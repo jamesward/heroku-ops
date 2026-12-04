@@ -7,7 +7,7 @@ lazy val root = (project in file(".")).dependsOn(
   Option.when(useLocal)(RootProject(localMcp): ClasspathDep[ProjectReference]).toSeq*
 )
 
-libraryDependencies ++= Option.unless(useLocal)("com.jamesward" %% "zio-http-mcp" % "0.16.1").toSeq
+libraryDependencies ++= Option.unless(useLocal)("com.jamesward" %% "zio-http-mcp" % "0.16.2").toSeq
 
 enablePlugins(JavaAppPackaging)
 
@@ -44,4 +44,4 @@ javaOptions += "-Djava.net.preferIPv4Stack=true"
 // SkillsJars: extract agent Skills with `./sbta extractSkillsJars`
 skillsJarsOutputDir := Some(file(".kiro/skills"))
 
-libraryDependencies += "com.jamesward" % "skills" % "0.0.27" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.29" % Skills
