@@ -229,7 +229,7 @@ An ops source watches production and reports. It doesn't decide what happens nex
 | Detect | classify lines, count in windows, apply thresholds (today's `Classifier`, `Detector` and alert rules) | — |
 | Report | condition started, ongoing and cleared events, signed | verify, store, de-duplicate |
 | Decide | — | the incident policy: record, notify, investigate, or (later) remediate |
-| Rate limits and cooldowns | — | per app and per incident (today's 30-minute cooldown, 10 an hour, and 24-hour repeat move here) |
+| Rate limits and cooldowns | — | per app and per incident (today's re-alert after 30 quiet minutes, 10 an hour, and 24-hour repeat move here) |
 | Triage data | its read-only MCP tools | proxies them to sessions, pinned to the session's own app (5.8) |
 | Fallback alarm | `/alarm` when the factory doesn't acknowledge an event | — |
 | Control | — | `OpsControl` for that source (for heroku-ops: drains and webhooks through the allowlisted Heroku client) |

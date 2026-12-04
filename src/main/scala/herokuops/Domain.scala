@@ -52,6 +52,9 @@ enum Event derives CanEqual:
   case From(client: Int)
   /** A 503 the app answered within [[Classifier.FastMillis]]: a deliberate rejection, such as a full bulkhead, not a failure (#28). */
   case FastUnavailable
+  /** A 503 the app answered (the router's `at=info`, not an H-code error), however long it took: the app's own "unavailable, retry"
+    * answer, such as javadocs' 20 s wait for a busy parse (projects#86). */
+  case Unavailable
   /** `request` is the router line's dyno and request id, for a timeout or 5xx (#24). */
   case Observed(signal: Signal, sample: String, request: Option[RequestRef] = None)
   case Measured(dyno: String, memory: MemorySample)

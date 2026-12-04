@@ -51,10 +51,14 @@ object PureSpec extends ZIOSpecDefault:
         val at = Instant.parse("2026-11-03T05:41:00Z")
         assertTrue(
           Classifier.classify(LogMessage("heroku", "router", h12)).collect { case Event.Observed(_, _, r) => r } ==
-            List(Some(RequestRef(Some("web.1"), Some("ab-12")))),
+            List(Some(RequestRef(Some("web.1"), Some("ab-12"), Some("/x")))),
           Classifier.classify(LogMessage("heroku", "router", "at=error code=H13 method=GET path=\"/\" dyno=web.1")).collect { case Event.Observed(_, _, r) => r } == List(None),
           Classifier.appLine(LogMessage("app", "web.1", """{"message":"x","request_id":"ab-12"}"""), at) == Some(AppLine(at, "web.1", Some("ab-12"), "\"x\" request_id=ab-12")),
           Classifier.appLine(LogMessage("app", "web.1", "plain"), at).flatMap(_.requestId).isEmpty,
+          Classifier.appLine(LogMessage("app", "web.1", "plain"), at).exists(!_.warning),
+          Classifier.appLine(LogMessage("app", "web.1", """{"level":"WARN","message":"slow"}"""), at).exists(_.warning),
+          Classifier.appLine(LogMessage("app", "web.1", """{"level":"INFO","message":"an ERROR in the text"}"""), at).exists(!_.warning),
+          Classifier.appLine(LogMessage("app", "web.1", "2026-12-04 ERROR boom"), at).exists(_.warning),
           Classifier.appLine(LogMessage("app", "api", "not a dyno"), at).isEmpty,
           Classifier.appLine(LogMessage("heroku", "web.1", "State changed"), at).isEmpty,
         )
@@ -314,14 +318,20 @@ object PureSpec extends ZIOSpecDefault:
         val (_, held) = Detector.evaluate(app, burst(1, 2), at(2))
         val shed = Detector.conditions(burst(1, 2), at(2))
         val (_, slow) = Detector.evaluate(app, burst(30, 2), at(2))
+        val slowHeld = Detector.conditions(burst(30, 2), at(2))
         val (_, sustained) = Detector.evaluate(app, burst(1, 5), at(5))
-        val (_, fresh) = Detector.evaluate(app, (20 until 22).foldLeft(Detector.empty)((s, m) => minute(s, m, 1439, 247, 1)), at(2))
+        val noBaseline = (20 until 22).foldLeft(Detector.empty)((s, m) => minute(s, m, 1439, 247, 1))
+        val (_, fresh) = Detector.evaluate(app, noBaseline, at(2))
         assertTrue(
           held.isEmpty,
           shed.map(_.text) == List("servererror x494 (fast 503s during a 17× request burst; 52 clients, the busiest sent 444 requests; not alerted unless it lasts 5 minutes)"),
-          slow.exists(_.reasons.exists(r => r.signal == Signal.ServerError && r.shedding.isEmpty)),
+          // Slow 503s are the app's answer too: held, but not called a burst (projects#86).
+          slow.isEmpty,
+          slowHeld.map(_.text) == List("""servererror x494 (503s from the app, its "unavailable, retry" answer; not alerted unless it lasts 5 minutes)"""),
           sustained.toList.flatMap(_.reasons).exists(r => r.shedding.exists(_.sustained) && r.text.startsWith("servererror x1235 (fast 503s during a 17× request burst")),
-          fresh.nonEmpty,
+          // Without a baseline there is no burst to measure, but they are still the app's own 503s (projects#86).
+          fresh.isEmpty,
+          Detector.conditions(noBaseline, at(2)).map(_.shedding) == List(Some(Shedding(false, None))),
         )
       },
       test("three failed probes mean down; two good ones mean up") {
@@ -340,7 +350,7 @@ object PureSpec extends ZIOSpecDefault:
           (next, hours ++ alert.map(_ => (at.getEpochSecond - t0.getEpochSecond) / 3600))
         assertTrue(fired._2 == List(0L, 24L))
       },
-      test("a condition that clears and returns alerts again only after the cooldown") {
+      test("a condition that clears and returns alerts again only after 30 quiet minutes") {
         val t0 = Instant.parse("2026-11-03T05:00:00Z")
         def crash(s: AppState, min: Long) = Detector.record(s, Event.Observed(Signal.Crash, "c"), t0.plusSeconds(min * 60))
         def eval(s: AppState, min: Long) = Detector.evaluate(app, s, t0.plusSeconds(min * 60))
@@ -348,8 +358,59 @@ object PureSpec extends ZIOSpecDefault:
         val (s2, _) = eval(s1, 10)
         val (s3, a3) = eval(crash(s2, 15), 15)
         val (s4, _) = eval(s3, 25)
-        val (_, a5) = eval(crash(s4, 40), 40)
-        assertTrue(a1.nonEmpty, a3.isEmpty, a5.nonEmpty)
+        // 40 minutes after the first alert, but only 25 after the condition was last seen
+        val (s5, a5) = eval(crash(s4, 40), 40)
+        val (s6, _) = eval(s5, 50)
+        val (_, a7) = eval(crash(s6, 75), 75)
+        assertTrue(a1.nonEmpty, a3.isEmpty, a5.isEmpty, a7.nonEmpty)
+      },
+      test("a condition that flaps (gone for a minute every few) alerts once, then again only after a day (projects#86)") {
+        val t0 = Instant.parse("2026-12-04T00:00:00Z")
+        // A crash every 6 minutes is in the 5-minute window for 5 minutes, then out of it for 1.
+        val evals = (0 until 25 * 120).map(i => t0.plusSeconds(i * 30L))
+        val (_, fired, cleared) = evals.foldLeft((Detector.empty, List.empty[Long], 0)): (acc, at) =>
+          val (s, fired, cleared) = acc
+          val minutes = (at.getEpochSecond - t0.getEpochSecond) / 60
+          val recorded = if at.getEpochSecond % 360 == 0 then Detector.record(s, Event.Observed(Signal.Crash, "c"), at) else s
+          val (next, alert) = Detector.evaluate(app, recorded, at)
+          (next, fired ++ alert.map(_ => minutes), cleared + (if s.active(Signal.Crash) && !next.active(Signal.Crash) then 1 else 0))
+        assertTrue(cleared > 200, fired == List(0L, 24L * 60))
+      },
+      test("javadocs' slow 503s (its 20 s busy answer): 4 minutes don't alert; 40 minutes with gaps of up to 4 minutes alert once (projects#86)") {
+        val t0 = Instant.parse("2026-12-04T18:20:00Z")
+        def line(path: String, service: Int, status: Int, i: Int) =
+          s"""at=info method=GET path="$path" host=www.javadocs.dev request_id=r$i fwd="198.51.100.${i % 50}" dyno=web.1 connect=0ms service=${service}ms status=$status bytes=81"""
+        def minute(s: AppState, m: Int, busy: Int): AppState =
+          val at = t0.plusSeconds(m * 60L)
+          val lines = List.tabulate(100)(i => line("/", 30, 200, i)) ++
+            List.tabulate(busy)(i => line(s"/llms/com.microsoft.graph/microsoft-graph/6.${15 - i % 6}.0", 20007, 503, i))
+          lines.flatMap(l => Classifier.classify(LogMessage("heroku", "router", l))).foldLeft(s)(Detector.record(_, _, at))
+        /** Evaluates every 30 s, as `Ops.evaluateAll` does, through `minutes` minutes of traffic with `busy(m)` 503s in minute `m`. */
+        def run(minutes: Int)(busy: Int => Int): List[Alert] =
+          (0 until minutes * 2).foldLeft((Detector.empty, List.empty[Alert])): (acc, i) =>
+            val (s, alerts) = acc
+            val recorded = if i % 2 == 0 then minute(s, i / 2, busy(i / 2)) else s
+            val (next, alert) = Detector.evaluate(app, recorded, t0.plusSeconds(i * 30L + 15))
+            (next, alerts ++ alert)
+          ._2
+        // javadocs-29940148: 11 503s on /llms/... in about 4 minutes
+        val short = run(20)(m => if m >= 2 && m < 6 then List(3, 3, 3, 2)(m - 2) else 0)
+        val heldText = Detector.conditions((0 until 6).foldLeft(Detector.empty)((s, m) => minute(s, m, if m >= 2 then 3 else 0)), t0.plusSeconds(5 * 60L + 15))
+        // 18:26–19:06: 1–8 a minute, none for 4 minutes in the middle (gone from the window long enough to "clear", 33 minutes after the alert)
+        val long = run(50)(m => if m < 40 && !(m >= 30 && m < 34) then 1 + m % 8 else 0)
+        assertTrue(
+          short.isEmpty,
+          heldText.map(_.text) == List("""servererror x12 (503s from the app, its "unavailable, retry" answer; not alerted unless it lasts 5 minutes)"""),
+          long.size == 1,
+          long.head.at == t0.plusSeconds(4 * 60L + 15),
+          long.head.reasons.map(_.text) == List("""servererror x15 (503s from the app, its "unavailable, retry" answer)"""),
+        )
+      },
+      test("router H-code 503s aren't the app's answer, so they aren't held") {
+        val t0 = Instant.parse("2026-12-04T18:20:00Z")
+        val h18 = """at=error code=H18 desc="Server Request Interrupted" method=GET path="/" host=h request_id=r fwd="1.2.3.4" dyno=web.1 connect=0ms service=20ms status=503 bytes=0"""
+        val s = (1 to 10).foldLeft(Detector.empty)((s, _) => Classifier.classify(LogMessage("heroku", "router", h18)).foldLeft(s)(Detector.record(_, _, t0)))
+        assertTrue(Detector.conditions(s, t0).map(_.shedding) == List(None), Detector.evaluate(app, s, t0)._2.nonEmpty)
       },
     ),
     suite("McpRequestLog")(

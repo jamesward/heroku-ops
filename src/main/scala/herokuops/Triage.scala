@@ -25,7 +25,7 @@ final case class AppSummary(
   * `distinct` (#28). Addresses are never kept or returned, only counts. */
 final case class ClientsOut(distinct: Int, busiest: Int, capped: Boolean) derives Schema, CanEqual
 /** `memory` is the minute's peak of each field, across samples and dynos, when the app logs `log-runtime-metrics`. `signals` also has
-  * `fast503`, the 503s answered within 5 ms (shedding, not failing). */
+  * `app503`, the 503s the app answered itself (not a router H-code), and `fast503`, those answered within 5 ms (shedding, not failing). */
 final case class MinutePoint(minute: Instant, requests: Int, signals: Map[String, Int], memory: Option[MemoryOut], clients: Option[ClientsOut] = None) derives Schema
 final case class AppDetail(summary: AppSummary, lastMinutes: List[MinutePoint]) derives Schema
 final case class Apps(apps: List[AppSummary]) derives Schema
@@ -34,7 +34,8 @@ final case class Series(app: String, points: List[MinutePoint]) derives Schema
 final case class AppLineOut(at: Instant, dyno: String, sameRequest: Boolean, line: String) derives Schema, CanEqual
 /** `appLines` only when asked for, and only for a timeout or 5xx. `buildOutput`: for the app's latest buildfailed, the end of its output. */
 final case class EventOut(at: Instant, signal: String, sample: String, appLines: Option[List[AppLineOut]] = None, buildOutput: Option[List[String]] = None) derives Schema
-final case class Events(app: String, events: List[EventOut]) derives Schema
+/** `note` says when app lines were left out to keep the response small (see [[Triage.AppLinesBudget]]). */
+final case class Events(app: String, events: List[EventOut], note: Option[String] = None) derives Schema
 final case class AddedOut(at: Instant, conditions: List[String]) derives Schema
 final case class IncidentOut(
     id: String,
@@ -88,23 +89,44 @@ object Triage:
       val b = st.buckets.get(m)
       MinutePoint(Instant.ofEpochSecond(m * 60), b.map(_.requests).getOrElse(0),
         b.map(x => x.counts.collect { case (sig, n) if n > 0 => sig.toString.toLowerCase -> n } ++
-          Option.when(x.fastUnavailable > 0)("fast503" -> x.fastUnavailable)).getOrElse(Map.empty),
+          Option.when(x.unavailable > 0)("app503" -> x.unavailable) ++ Option.when(x.fastUnavailable > 0)("fast503" -> x.fastUnavailable)).getOrElse(Map.empty),
         b.flatMap(_.memory).map(p => memory(p.fields, p.rssSwap)),
         b.flatMap(x => x.clients.values.maxOption.map(ClientsOut(x.clients.size, _, x.clients.size >= Detector.MaxClients))))
 
   def detail(s: OpsState, w: Watched, now: Instant): AppDetail = AppDetail(summary(s, w, now), series(s, w, now, 15))
 
   val AppLinesPerEvent = 20
+  /** The app lines of one response, in characters (each line's text plus [[AppLineOverhead]]): 10 events of 20 lines came to 51 KB, over
+    * an agent's tool-output limit (projects#86). */
+  val AppLinesBudget = 20000
+  /** About what the JSON of a line's `at`, `dyno` and `sameRequest` adds to its text. */
+  private val AppLineOverhead = 80
 
-  /** With `appLines`, a timeout or 5xx also has the app's own lines of the same request, or else of its dyno within [[AppLines.Around]]. */
+  /** The app lines given out so far in one response, and how many were left out for the budget. */
+  private final case class Given(shown: Set[AppLine], chars: Int, dropped: Int)
+
+  /** With `appLines`, a timeout or 5xx also has the app's own lines (see [[AppLines.ranked]]): at most [[AppLinesPerEvent]] each, none
+    * already given for a newer event, and at most [[AppLinesBudget]] in all. */
   def events(s: OpsState, w: Watched, signal: Option[String], limit: Int, appLines: Boolean = false): Events =
     val all = s.recent.getOrElse(w.app, Vector.empty).reverse
     val picked = signal.fold(all)(sig => all.filter(_.signal.toString.equalsIgnoreCase(sig)))
     val lines = s.appLines.getOrElse(w.app, AppLines.empty)
-    def context(n: Notable) = Option.when(appLines)(n.anchor).flatten.map: a =>
-      lines.around(a, AppLinesPerEvent).map(l => AppLineOut(l.at, l.dyno, AppLines.sameRequest(a, l), l.line))
+    def cost(l: AppLine) = l.line.length + AppLineOverhead
+    def context(n: Notable, g: Given): (Option[List[AppLineOut]], Given) =
+      Option.when(appLines)(n.anchor).flatten.fold((None, g)): a =>
+        val fresh = lines.ranked(a).filterNot(g.shown).take(AppLinesPerEvent)
+        val fits = fresh.scanLeft(g.chars)(_ + cost(_)).tail.takeWhile(_ <= AppLinesBudget).size
+        val (kept, over) = fresh.splitAt(fits)
+        val out = kept.sortBy(_.at).map(l => AppLineOut(l.at, l.dyno, AppLines.sameRequest(a, l), l.line))
+        (Some(out), Given(g.shown ++ kept, g.chars + kept.map(cost).sum, g.dropped + over.size))
     def output(n: Notable) = s.builds.get(w.app).filter(b => n.signal == Signal.BuildFailed && b.at.equals(n.at) && b.lines.nonEmpty).map(_.lines)
-    Events(w.app.value, picked.take(limit).toList.map(n => EventOut(n.at, n.signal.toString.toLowerCase, n.sample, context(n), output(n))))
+    val (out, total) = picked.take(limit).toList.foldLeft((List.empty[EventOut], Given(Set.empty, 0, 0))):
+      case ((acc, g), n) =>
+        val (ctx, next) = context(n, g)
+        (EventOut(n.at, n.signal.toString.toLowerCase, n.sample, ctx, output(n)) :: acc, next)
+    val note = Option.when(total.dropped > 0):
+      s"${total.dropped} app lines left out to keep this response under about $AppLinesBudget characters of them; ask for fewer events (limit) or one signal to see them"
+    Events(w.app.value, out.reverse, note)
 
   def incidents(s: OpsState, app: Option[String], limit: Int): Incidents =
     val all = s.incidents.reverse.filter(i => app.forall(_.equalsIgnoreCase(i.app.value)))

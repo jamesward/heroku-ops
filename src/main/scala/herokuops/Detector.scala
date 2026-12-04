@@ -10,6 +10,8 @@ final case class Bucket(
     memory: Option[MemoryPeak] = None,
     /** 503s answered within [[Classifier.FastMillis]]. */
     fastUnavailable: Int = 0,
+    /** 503s the app answered (the router's `at=info`), however long they took. */
+    unavailable: Int = 0,
     /** Requests per client hash, at most [[Detector.MaxClients]] clients. */
     clients: Map[Int, Int] = Map.empty,
 )
@@ -27,29 +29,37 @@ final case class AppState(
     heldDynoCrashes: List[Instant] = Nil,
     lastRelease: Option[Instant] = None,
     lastMemory: Option[MemoryReading] = None,
+    /** When each condition was last found, alerted or held: an onset alerts again only after [[Detector.Cooldown]] without it. */
+    lastSeen: Map[Signal, Instant] = Map.empty,
 )
 
-/** A `servererror` whose 5xx are nearly all fast 503s while the request rate is a multiple of its baseline: the app shedding a burst on
-  * purpose (javadocs' bulkhead, #28). `burst` is the busiest minute of the window over the baseline. It alerts only once it lasts the
-  * whole window (`sustained`). `clients` and `busiest` describe the window's requests: how many clients, and how many requests the busiest
-  * one sent. */
-final case class Shedding(burst: Double, sustained: Boolean, clients: Int, busiest: Option[Int]) derives CanEqual
+/** A `servererror` whose 5xx are nearly all 503s answered by the app: its deliberate "unavailable, retry" answer (javadocs' bulkhead, #28,
+  * and its 20 s wait for a busy parse, projects#86), not a failure. It alerts only once it lasts the whole window (`sustained`). `burst`
+  * when they are also fast 503s while the request rate is a multiple of its baseline: the app shedding a burst. */
+final case class Shedding(sustained: Boolean, burst: Option[Burst]) derives CanEqual
+
+/** `factor` is the busiest minute of the window over the baseline. `clients` and `busiest` describe the window's requests: how many
+  * clients, and how many requests the busiest one sent. */
+final case class Burst(factor: Double, clients: Int, busiest: Option[Int]) derives CanEqual
 
 final case class Reason(signal: Signal, count: Int, shedding: Option[Shedding] = None) derives CanEqual:
   def text: String =
     val base = s"${signal.toString.toLowerCase} x$count"
     shedding.fold(base): sh =>
-      val share = sh.busiest.fold("no client addresses"): n =>
-        s"${sh.clients}${if sh.clients >= Detector.MaxClients then "+" else ""} clients, the busiest sent $n requests"
       val held = if sh.sustained then "" else s"; not alerted unless it lasts ${Detector.WindowMinutes} minutes"
-      f"$base (fast 503s during a ${sh.burst}%.0f× request burst; $share$held)"
+      sh.burst match
+        case Some(b) =>
+          val share = b.busiest.fold("no client addresses"): n =>
+            s"${b.clients}${if b.clients >= Detector.MaxClients then "+" else ""} clients, the busiest sent $n requests"
+          f"$base (fast 503s during a ${b.factor}%.0f× request burst; $share$held)"
+        case None => s"""$base (503s from the app, its "unavailable, retry" answer$held)"""
 
 final case class Alert(app: AppName, at: Instant, reasons: List[Reason], samples: List[String])
 
 object Detector:
   val WindowMinutes = 5
   val KeepMinutes = 60
-  /** A condition that clears and comes back alerts again only after this long, so a flapping one doesn't fire repeatedly. */
+  /** A condition that comes back alerts again only after it was quiet (not found) this long, so a flapping one doesn't fire repeatedly. */
   val Cooldown: Duration = Duration.ofMinutes(30)
   /** A condition that never clears (javadocs has been over its memory quota for hours) alerts again only after this long. */
   val Repeat: Duration = Duration.ofHours(24)
@@ -70,8 +80,9 @@ object Detector:
   /** 5xx are rare in practice (none in hours of webjars, file-service, javadocs and semver traffic), so a few are news. */
   val ServerErrorMinimum = 5
   val ServerErrorRatio = 0.01
-  /** Shedding: at least this share of the window's 5xx are fast 503s, the busiest minute has this many times the baseline's requests per
-    * minute, and the baseline is the minutes before the window, at least [[BaselineMinutes]] of them with data. */
+  /** Held: at least this share of the window's 5xx are 503s answered by the app. A burst: as many are fast 503s, the busiest minute has
+    * this many times the baseline's requests per minute, and the baseline is the minutes before the window, at least [[BaselineMinutes]]
+    * of them with data. */
   val SheddingShare = 0.9
   val BurstFactor = 3.0
   val BaselineMinutes = 10
@@ -92,6 +103,7 @@ object Detector:
     val updated = event match
       case Event.Request => b.copy(requests = b.requests + 1)
       case Event.FastUnavailable => b.copy(fastUnavailable = b.fastUnavailable + 1)
+      case Event.Unavailable => b.copy(unavailable = b.unavailable + 1)
       case Event.From(c) =>
         if b.clients.contains(c) || b.clients.size < MaxClients then b.copy(clients = b.clients.updated(c, b.clients.getOrElse(c, 0) + 1)) else b
       case Event.Measured(_, memory) => b.copy(memory = Some(b.memory.fold(MemoryPeak.of(memory))(_.max(memory))))
@@ -161,24 +173,35 @@ object Detector:
   private def shedding(s: AppState, at: Instant, errors: Int): Option[Shedding] =
     val m = minute(at)
     val w = (m - WindowMinutes + 1 to m).map(k => s.buckets.getOrElse(k, noBucket))
+    Option.when(w.map(_.unavailable).sum >= errors * SheddingShare):
+      Shedding(w.forall(_.counts.getOrElse(Signal.ServerError, 0) > 0), burst(s, m, w, errors))
+
+  private def burst(s: AppState, m: Long, w: Seq[Bucket], errors: Int): Option[Burst] =
     val baseline = s.buckets.collect { case (k, b) if k <= m - WindowMinutes => b.requests }.toList
     val fast = w.map(_.fastUnavailable).sum
     val peak = w.map(_.requests).max
     Option.when(baseline.size >= BaselineMinutes && fast >= errors * SheddingShare):
       peak / (baseline.sum.toDouble / baseline.size).max(1)
-    .filter(_ >= BurstFactor).map: burst =>
+    .filter(_ >= BurstFactor).map: factor =>
       val clients = w.flatMap(_.clients).groupMapReduce(_._1)(_._2)(_ + _)
-      Shedding(burst, w.forall(_.counts.getOrElse(Signal.ServerError, 0) > 0), clients.size, clients.values.maxOption)
+      Burst(factor, clients.size, clients.values.maxOption)
 
-  /** An alert for each condition that has just started (and hasn't alerted in the last [[Cooldown]]), or has lasted [[Repeat]]. */
+  /** An alert for each condition that has just started after [[Cooldown]] without it (or for the first time), or that last alerted
+    * [[Repeat]] ago. A condition that flaps (the window dips under its threshold for a minute) alerts once, then again after [[Repeat]]. */
   def evaluate(app: AppName, s: AppState, at: Instant): (AppState, Option[Alert]) =
-    // Shedding that hasn't lasted the window is neither alerted nor active, so it alerts as a new condition once it has.
-    val found = reasons(s, at).filterNot(_.shedding.exists(!_.sustained))
+    val all = reasons(s, at)
+    // A held servererror that hasn't lasted the window is neither alerted nor active, so it alerts as a new condition once it has. It
+    // still counts as seen: the condition hasn't gone quiet.
+    val found = all.filterNot(_.shedding.exists(!_.sustained))
     val due = found.filter: r =>
-      val last = s.lastFire.get(r.signal)
       val onset = !s.active.contains(r.signal)
-      last.forall(l => (onset && !l.isAfter(at.minus(Cooldown))) || !l.isAfter(at.minus(Repeat)))
-    val next = s.copy(active = found.map(_.signal).toSet, lastFire = s.lastFire ++ due.map(_.signal -> at))
+      val quiet = s.lastSeen.get(r.signal).forall(!_.isAfter(at.minus(Cooldown)))
+      s.lastFire.get(r.signal).forall(l => (onset && quiet) || !l.isAfter(at.minus(Repeat)))
+    val next = s.copy(
+      active = found.map(_.signal).toSet,
+      lastFire = s.lastFire ++ due.map(_.signal -> at),
+      lastSeen = s.lastSeen ++ all.map(_.signal -> at),
+    )
     if due.isEmpty then (next, None)
     else
       val samples = window(s, at).flatMap(_.samples.values.flatten).distinct.take(5)
