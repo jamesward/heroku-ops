@@ -73,7 +73,7 @@ object TriageSpec extends ZIOSpecDefault:
       val lines = List("1.2.3.4", "1.2.3.4", "5.6.7.8").map(c => s"""at=info method=GET path="/" fwd="$c" dyno=web.1 service=1ms status=503""")
       val s = base.record(app, lines.flatMap(l => Classifier.classify(LogMessage("heroku", "router", l))), now)
       val p = Triage.series(s, w, now, 1).last
-      assertTrue(p.signals == Map("servererror" -> 3, "fast503" -> 3), p.clients == Some(ClientsOut(2, 2, false)))
+      assertTrue(p.signals == Map("servererror" -> 3, "app503" -> 3, "fast503" -> 3), p.clients == Some(ClientsOut(2, 2, false)))
     },
     test("an unknown app lists the watched ones") {
       assertTrue(Triage.find(base, "nope") == Left("unknown app 'nope'; watched apps: webjars"))
@@ -102,6 +102,51 @@ object TriageSpec extends ZIOSpecDefault:
         lines.map(_.at) == List(t0, t0.plusSeconds(10), t0.plusSeconds(35)),
         lines.forall(_.dyno == "web.1"),
         Triage.events(s, w, Some("timeout"), 10).events.head.appLines.isEmpty,
+      )
+    },
+    test("without a request id, an event's app lines prefer WARN or worse and lines naming its path; a line isn't repeated for an older event (projects#86)") {
+      val t0 = now.minusSeconds(120)
+      def batch(s: OpsState, at: Instant, msgs: LogMessage*) =
+        s.record(app, msgs.toList.flatMap(Classifier.classify), at).logged(app, msgs.toList.flatMap(Classifier.appLine(_, at)), at)
+      def router(path: String, rid: String) =
+        LogMessage("heroku", "router", s"""at=info method=GET path="$path?q=1" host=h request_id=$rid fwd="1.2.3.4" dyno=web.1 connect=0ms service=20007ms status=503 bytes=81""")
+      def line(text: String) = LogMessage("app", "web.1", text)
+      val noise = (1 to 25).map(i => t0.plusSeconds(i % 20) -> line(s"""{"level":"INFO","message":"Http request served","n":$i}"""))
+      val s = (noise ++ Seq(
+        t0.plusSeconds(1) -> line("""{"level":"WARN","message":"Sources parse slow"}"""),
+        t0.plusSeconds(2) -> line("""{"level":"INFO","message":"Http request served","path":"/llms/g/a/1.0"}"""),
+        t0.plusSeconds(20) -> router("/llms/g/a/1.0", "rid-1"),
+        t0.plusSeconds(21) -> router("/llms/g/a/2.0", "rid-2"),
+        t0.plusSeconds(25) -> line("after"),
+      )).sortBy(_._1).foldLeft(base)((st, e) => batch(st, e._1, e._2))
+      val events = Triage.events(s, w, Some("servererror"), 10, appLines = true)
+      val older = events.events.last.appLines.toList.flatten.map(_.line)
+      val newer = events.events.head.appLines.toList.flatten.map(_.line)
+      assertTrue(
+        events.events.map(_.sample.contains("2.0")) == List(true, false),
+        newer.size == Triage.AppLinesPerEvent,
+        newer.exists(_.startsWith("WARN")),
+        !newer.exists(_.contains("/llms/g/a/1.0")),
+        older.exists(_.contains("/llms/g/a/1.0")),
+        older.intersect(newer).isEmpty,
+        events.note.isEmpty,
+      )
+    },
+    test("app lines are capped at about 20,000 characters per response, and the result says how many were left out (projects#86)") {
+      val text = "x" * 280
+      val s = (0 until 12).foldLeft(base): (st, e) =>
+        val at = now.minusSeconds(3000 - e * 100L)
+        val h12 = Event.Observed(Signal.Timeout, "h12", Some(RequestRef(Some("web.1"), Some(s"rid-$e"))))
+        st.record(app, List(h12), at).logged(app, (0 until 20).toList.map(i => AppLine(at.plusSeconds(i), "web.1", Some(s"rid-$e"), s"$e $i $text")), at)
+      val events = Triage.events(s, w, None, 12, appLines = true)
+      val shown = events.events.flatMap(_.appLines.toList.flatten)
+      val chars = shown.map(_.line.length + 80).sum
+      assertTrue(
+        chars <= Triage.AppLinesBudget,
+        chars > Triage.AppLinesBudget - 400,
+        events.events.head.appLines.exists(_.size == 20),
+        events.events.last.appLines.contains(Nil),
+        events.note.exists(_.startsWith(s"${12 * 20 - shown.size} app lines left out")),
       )
     },
     test("app lines are bounded per app (#24)") {

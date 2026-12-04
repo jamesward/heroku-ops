@@ -13,6 +13,8 @@ object Classifier:
   private val Memory = raw"Error (R1[45]) ".r.unanchored
   private val JsonLevel = raw""""level"\s*:\s*"(\w+)"""".r.unanchored
   private val TextError = raw"\b(ERROR|FATAL)\b".r.unanchored
+  private val TextWarning = raw"\b(WARN|WARNING|ERROR|FATAL)\b".r.unanchored
+  private val Warning = Set("WARN", "WARNING", "ERROR", "FATAL")
   private val Path = raw"""path="([^"?]*)\?[^"]*"""".r
   private val Fwd = raw"""fwd="[^"]*"""".r
   private val Millis = raw"(\d+)ms".r
@@ -41,7 +43,12 @@ object Classifier:
   /** The app's own line from a dyno (`web.1`), kept to put next to a timeout or 5xx (#24). */
   def appLine(m: LogMessage, at: Instant): Option[AppLine] =
     Option.when(m.source == "app" && isDyno(m.proc)):
-      AppLine(at, m.proc, AppRequestId.findFirstMatchIn(m.text).map(_.group(1)), appSample(m.text))
+      AppLine(at, m.proc, AppRequestId.findFirstMatchIn(m.text).map(_.group(1)), appSample(m.text), warning(m.text))
+
+  /** WARN or worse: a JSON line by its own `level`, a text line by the word. */
+  private def warning(text: String): Boolean = JsonLevel.findFirstMatchIn(text) match
+    case Some(m) => Warning(m.group(1).toUpperCase)
+    case None    => TextWarning.findFirstIn(text).isDefined
 
   def classify(m: LogMessage): List[Event] =
     if m.source == "heroku" && m.proc == "router" then router(m.text)
@@ -62,12 +69,14 @@ object Classifier:
     val serverError = status.filter(_ >= 500).map(_ => Signal.ServerError)
     val seen = Option.when(f.contains("method"))(Event.Request).toList
     val client = f.get("fwd").flatMap(_.split(',').headOption).map(_.trim).filter(_.nonEmpty).map(c => Event.From(MurmurHash3.stringHash(c)))
-    val fast = Option.when(status.contains(503) && f.get("at").contains("info") && f.get("service").exists:
+    val answered503 = status.contains(503) && f.get("at").contains("info")
+    val unavailable = Option.when(answered503)(Event.Unavailable)
+    val fast = Option.when(answered503 && f.get("service").exists:
       case Millis(ms) => ms.toIntOption.exists(_ <= FastMillis)
       case _          => false
     )(Event.FastUnavailable)
-    val request = RequestRef(f.get("dyno").filter(isDyno), f.get("request_id").filter(RequestId.matches))
-    seen ++ client ++ fast ++ failure.orElse(serverError).map: sig =>
+    val request = RequestRef(f.get("dyno").filter(isDyno), f.get("request_id").filter(RequestId.matches), f.get("path").map(_.takeWhile(_ != '?')).map(sample))
+    seen ++ client ++ unavailable ++ fast ++ failure.orElse(serverError).map: sig =>
       Event.Observed(sig, sample(text), Option.when(sig == Signal.Timeout || sig == Signal.ServerError)(request))
     .toList
 
