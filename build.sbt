@@ -1,13 +1,5 @@
-// ./sbta -Dlocal ...  builds against ../zio-http-mcp instead of the published artifact (stop the sbt daemon first:
-// ./sbta shutdown). Never commit it enabled.
-val useLocal = sys.props.contains("local")
-val localMcp = file("../zio-http-mcp")
-
-lazy val root = (project in file(".")).dependsOn(
-  Option.when(useLocal)(RootProject(localMcp): ClasspathDep[ProjectReference]).toSeq*
-)
-
-libraryDependencies ++= Option.unless(useLocal)("com.jamesward" %% "zio-http-mcp" % "0.16.2").toSeq
+// To build against a zio-http-mcp checkout instead of the release, list it in .local-deps (sbt-local-deps; see AGENTS.md)
+libraryDependencies += "com.jamesward" %% "zio-http-mcp" % "0.16.2"
 
 enablePlugins(JavaAppPackaging)
 

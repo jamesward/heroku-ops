@@ -60,7 +60,7 @@ What the data showed:
 
 ## Build, Test & Dev Workflow
 
-- Working on `zio-http-mcp` together with this project: `./sbta shutdown`, then `./sbta -Dlocal ...` builds against the checkout at `../zio-http-mcp` instead of the published artifact (zen-of-projects "Working on a dependency from source"). Never commit it enabled, and don't commit code that needs an unreleased library API.
+- Working on `zio-http-mcp` together with this project: list its checkout (`../zio-http-mcp`) in the gitignored `.local-deps`, and the build uses its source instead of the published artifact (zen-of-projects "Working on a dependency from source"). Don't commit code that needs an unreleased library API.
 
 - Validation: `./sbta "Test / compile; testFull; stage"` (no Docker or gated tests).
 - Run the server: `PORT=8080 ./sbta run`, then `curl localhost:8080/health`.
