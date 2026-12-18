@@ -15,7 +15,7 @@ scalacOptions ++= Seq(
   "-Werror",
 )
 
-val zioVersion = "2.1.27"
+val zioVersion = "2.1.28"
 
 libraryDependencies ++= Seq(
   "dev.zio"   %% "zio"                 % zioVersion,
@@ -36,4 +36,4 @@ javaOptions += "-Djava.net.preferIPv4Stack=true"
 // SkillsJars: extract agent Skills with `./sbta extractSkillsJars`
 skillsJarsOutputDir := Some(file(".kiro/skills"))
 
-libraryDependencies += "com.jamesward" % "skills" % "0.0.32" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.33" % Skills
