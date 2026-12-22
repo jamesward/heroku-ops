@@ -6,7 +6,7 @@ import zio.http.*
 
 /** heroku-ops' configuration of zio-http-guard (zen-of-projects "An abuse guard in front of every public route").
   *
-  * It wraps `/mcp` and every path that isn't a route ([[unmatched]]), outermost, with the request id and the MCP request log inside it
+  * It wraps `/mcp` and every path that isn't a route (zio-http-guard adds a `404` for those), outermost, with the request id and the MCP request log inside it
   * ([[apply]]), so those lines carry `request_id` and the guard's `client_ip`, `guard_tier` and `guard_reason`.
   * - `probe`: a scanner path (`/.env`, `*.php`, `/wp-admin`; `Probe.suspectPath`) is a `404` and flags the client for `GUARD_FLAG_FOR`,
   *   judged without `.well-known` segments, so an MCP client's OAuth discovery (`/mcp/.well-known/oauth-protected-resource`) isn't one.
@@ -33,10 +33,7 @@ object HerokuOpsGuard:
 
   val layer: ZLayer[Any, Config.Error, Guard] = ZLayer.scoped(make)
 
-  /** A `404` for any path that isn't a route, so the guard judges scanners' paths too: an unmatched request never reaches a route's
-    * middleware. */
-  val unmatched: Routes[Any, Response] = Routes(RoutePattern.any -> Handler.notFound)
-
-  /** `routes` and [[unmatched]] behind the guard, with the request id inside it. */
+  /** `routes` behind the guard, with the request id inside it. The guard adds a `404` for every path that isn't a route, so it judges
+    * scanners' paths too. */
   def apply[Env](routes: Routes[Env, Response]): Routes[Env & Guard, Response] =
-    (routes ++ unmatched) @@ OpsRoutes.requestId @@ Guard.fromEnvironment
+    routes @@ OpsRoutes.requestId @@ Guard.fromEnvironment
