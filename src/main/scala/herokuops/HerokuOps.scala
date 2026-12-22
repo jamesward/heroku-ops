@@ -1,5 +1,6 @@
 package herokuops
 
+import com.jamesward.zio_http_guard.guard.Guard
 import zio.*
 import zio.http.*
 
@@ -27,9 +28,11 @@ object HerokuOps extends ZIOAppDefault:
     * Installed as the bootstrap, not with `.provide`, so the fibers the server forks inherit it. */
   override val bootstrap = AppLogging.json
 
-  /** Every route, with the request id on its log entries. */
-  val app: Routes[Ops & Settings, Response] = (OpsRoutes.routes ++ OpsMcp.routes) @@ OpsRoutes.requestId
+  /** Every route, with the request id on its log entries: `/mcp` and unmatched paths behind the guard, Heroku's drains and webhooks,
+    * `/alarm` and `/health` not (see `HerokuOpsGuard`). */
+  val app: Routes[Ops & Settings & Guard, Response] =
+    (OpsRoutes.routes @@ OpsRoutes.requestId) ++ HerokuOpsGuard(OpsMcp.routes)
 
   def run =
     (background *> Server.serve(app))
-      .provide(Ops.live, Settings.live, Client.default, Server.live, serverConfig, Scope.default)
+      .provide(Ops.live, Settings.live, HerokuOpsGuard.layer, Client.default, Server.live, serverConfig, Scope.default)

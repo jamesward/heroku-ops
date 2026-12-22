@@ -20,6 +20,7 @@ val zioVersion = "2.1.28"
 libraryDependencies ++= Seq(
   "dev.zio"   %% "zio"                 % zioVersion,
   "dev.zio"   %% "zio-http"            % "3.12.0",
+  "com.jamesward" %% "zio-http-guard"  % "0.4.0",
   "dev.zio"   %% "zio-logging"         % "2.5.5",
   // The slf4j2 bridge is the sole slf4j provider, so Netty and the other Java libraries log through ZIO's logger.
   "dev.zio"   %% "zio-logging-slf4j2-bridge" % "2.5.5",

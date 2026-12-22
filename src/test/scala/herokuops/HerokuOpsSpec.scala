@@ -97,7 +97,7 @@ object HerokuOpsSpec extends ZIOSpecDefault:
         out <- ZTestLogger.logOutput
         seen = out.filter(_.message().startsWith("drain rejected")).map(_.annotations.get("request_id"))
       yield assertTrue(seen == Chunk(Some("f9ed4675-f1c5-3513-c61a-3b3b4e25b4c0"), None))
-    }.provideSomeLayer[Ops & Scope](ZLayer.succeed(Settings("http://unused", master))),
+    }.provideSomeLayer[Ops & Scope](ZLayer.succeed(Settings("http://unused", master)) ++ HerokuOpsGuard.layer),
     test("the first request tells the app its own address; later ones don't change it") {
       def at(host: String, proto: Option[String]) =
         Request.get(URL(Path.root / "health")).addHeader("Host", host).pipe(r => proto.fold(r)(p => r.addHeader("X-Forwarded-Proto", p)))
