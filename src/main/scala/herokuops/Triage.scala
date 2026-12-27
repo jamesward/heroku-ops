@@ -36,6 +36,11 @@ final case class AppLineOut(at: Instant, dyno: String, sameRequest: Boolean, lin
 final case class EventOut(at: Instant, signal: String, sample: String, appLines: Option[List[AppLineOut]] = None, buildOutput: Option[List[String]] = None) derives Schema
 /** `note` says when app lines were left out to keep the response small (see [[Triage.AppLinesBudget]]). */
 final case class Events(app: String, events: List[EventOut], note: Option[String] = None) derives Schema
+/** One of the app's own lines, for `recent_logs`. */
+final case class LogLineOut(at: Instant, dyno: String, level: Option[String], requestId: Option[String], line: String) derives Schema, CanEqual
+/** `matched` counts every kept line that passed the filter, `lines` the newest of them that fit, oldest first. `keptSince` is the oldest
+  * line heroku-ops still has for the app (it keeps the last [[AppLines.LogLines]], in memory). */
+final case class Logs(app: String, lines: List[LogLineOut], matched: Int, keptSince: Option[Instant], note: Option[String] = None) derives Schema, CanEqual
 final case class AddedOut(at: Instant, conditions: List[String]) derives Schema
 final case class IncidentOut(
     id: String,
@@ -127,6 +132,22 @@ object Triage:
     val note = Option.when(total.dropped > 0):
       s"${total.dropped} app lines left out to keep this response under about $AppLinesBudget characters of them; ask for fewer events (limit) or one signal to see them"
     Events(w.app.value, out.reverse, note)
+
+  /** The characters of one `recent_logs` response, counted as for [[AppLinesBudget]]. */
+  val LogsBudget = 20000
+
+  /** The app's newest kept lines that match `filter` and are at most `minutes` old: at most `limit`, and at most [[LogsBudget]]. */
+  def logs(s: OpsState, w: Watched, filter: Option[LogFilter], minutes: Option[Int], limit: Int, now: Instant): Logs =
+    val log = s.appLines.getOrElse(w.app, AppLines.empty).log
+    val recent = minutes.fold(log)(m => log.filter(!_.at.isBefore(now.minusSeconds(m * 60L))))
+    val matched = filter.fold(recent)(f => recent.filter(f.matches))
+    val newest = matched.takeRight(limit).reverse
+    val fits = newest.scanLeft(0)(_ + _.line.length + AppLineOverhead).tail.takeWhile(_ <= LogsBudget).size
+    val shown = newest.take(fits).reverse
+    val left = matched.size - shown.size
+    val note = Option.when(left > 0):
+      s"$left older matching lines left out (limit $limit, or about $LogsBudget characters); narrow the filter or minutes, or raise limit"
+    Logs(w.app.value, shown.toList.map(l => LogLineOut(l.at, l.dyno, l.level.map(_.label), l.requestId, l.line)), matched.size, log.headOption.map(_.at), note)
 
   def incidents(s: OpsState, app: Option[String], limit: Int): Incidents =
     val all = s.incidents.reverse.filter(i => app.forall(_.equalsIgnoreCase(i.app.value)))

@@ -11,12 +11,14 @@ object OpsMcp:
   final case class AppArg(app: String) derives Schema
   final case class SeriesArg(app: String, minutes: Option[Int]) derives Schema
   final case class EventsArg(app: String, signal: Option[String], limit: Option[Int], appLines: Option[Boolean]) derives Schema
+  final case class LogsArg(app: String, filter: Option[String], minutes: Option[Int], limit: Option[Int]) derives Schema
   final case class IncidentsArg(app: Option[String], limit: Option[Int]) derives Schema
 
   private val instructions =
     """Read-only view of the production Heroku apps that heroku-ops watches. Use it to triage an incident:
       |list_apps shows every app's status; app_status adds the last 15 minutes; recent_events quotes the log lines behind
-      |an alert (with appLines, a timeout's or 5xx's own app log lines too); timeseries gives per-minute counts and, for apps with log-runtime-metrics, the minute's peak memory (in MB:
+      |an alert (with appLines, a timeout's or 5xx's own app log lines too); recent_logs gives the app's own last log lines, whatever they say,
+      |with a filter expression; timeseries gives per-minute counts and, for apps with log-runtime-metrics, the minute's peak memory (in MB:
       |rssSwap, which is what Heroku's R14 compares with the quota, then quota, rss, swap, cache and total, which also counts reclaimable page cache); incidents shows what heroku-ops told the app's routine and whether it
       |arrived; releases shows recent deploys, to line a problem up with a change; probe_now requests the app now.
       |alert_rules explains what counts as a problem. Everything is in memory: a heroku-ops restart forgets history
@@ -45,6 +47,16 @@ object OpsMcp:
     .description("Newest first: the quoted log lines and webhook events behind an app's alerts (crash, timeout, routererror, servererror, memory, apperror, releasefailed, buildfailed). Optional signal filter, limit 20 (max 100). Lines are truncated, with query strings and client addresses removed. appLines: true adds, to each timeout and servererror, the app's own log lines of the same request (request_id), or else of the same dyno within 30 s, preferring WARN/ERROR lines and lines that mention the request's path (at most 20 per event, oldest first), to see where a request's time went. A line given for a newer event isn't repeated, and the response keeps about 20,000 characters of app lines in all: note says how many were left out. A buildfailed event has the failed build's commit in its sample and, for the app's latest one, buildOutput: the last lines of the build's output (at most 50).")
     .handle[Ops, ToolError, EventsArg, Events]: arg =>
       view.flatMap((_, s) => watched(s, arg.app).map(Triage.events(s, _, arg.signal, arg.limit.getOrElse(20).max(1).min(100), arg.appLines.contains(true))))
+
+  private val recentLogs = McpTool("recent_logs")
+    .annotations(readOnly = OptBool.True, destructive = OptBool.False, idempotent = OptBool.True)
+    .description("The app's own log lines (from its dynos, not the router's or Heroku's), oldest first: the newest that match, at most limit (default 100, max 500) and about 20,000 characters; note says how many matching lines were left out. heroku-ops keeps the last 2,000 lines per app, in memory: keptSince is the oldest it has. minutes keeps only lines at most that old. A JSON line is shown by its chosen fields (level, message, error, the cause's first line, request_id, short identifiers; the names of the rest), truncated, query strings removed. filter is an expression: words and \"quoted phrases\" match lines that contain them (ignoring case); level:warn matches WARN or worse (trace, debug, info, warn, error, fatal); dyno:web.1 one dyno, dyno:web every web dyno; request_id:<id> one request's lines. Terms side by side must all match (AND is optional), OR matches either, NOT or - negates, parentheses group: level:warn dyno:web (timeout OR \"pool exhausted\") -healthcheck.")
+    .handle[Ops, ToolError, LogsArg, Logs]: arg =>
+      for
+        (now, s) <- view
+        w <- watched(s, arg.app)
+        filter <- ZIO.foreach(arg.filter)(f => ZIO.fromEither(LogFilter.parse(f)).mapError(e => ToolError(s"filter: $e")))
+      yield Triage.logs(s, w, filter.flatten, arg.minutes.map(_.max(1)), arg.limit.getOrElse(100).max(1).min(500), now)
 
   private val timeseries = McpTool("timeseries")
     .annotations(readOnly = OptBool.True, destructive = OptBool.False, idempotent = OptBool.True)
@@ -84,7 +96,7 @@ object OpsMcp:
   val server: McpServer[Ops] =
     McpServer("heroku-ops", "0.1.0")
       .instructions(instructions)
-      .tool(listApps).tool(appStatus).tool(recentEvents).tool(timeseries).tool(incidents).tool(releases).tool(probeNow).tool(alertRules)
+      .tool(listApps).tool(appStatus).tool(recentEvents).tool(recentLogs).tool(timeseries).tool(incidents).tool(releases).tool(probeNow).tool(alertRules)
 
   /** The MCP endpoint, `/mcp`, behind `Authorization: Bearer <Secrets.mcpToken>`. The handshake (`initialize`, `ping`, ...) is answered
     * without the token so claude.ai's connector check sees a regular server; every other request without it gets HTTP 200 and a JSON-RPC

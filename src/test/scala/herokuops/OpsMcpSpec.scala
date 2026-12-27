@@ -51,7 +51,7 @@ object OpsMcpSpec extends ZIOSpecDefault:
         (code, text, _) <- rpc("tools/list")
       yield assertTrue(
         code == 200,
-        List("list_apps", "app_status", "recent_events", "timeseries", "incidents", "releases", "probe_now", "alert_rules").forall(n => text.contains(s""""name":"$n"""")),
+        List("list_apps", "app_status", "recent_events", "recent_logs", "timeseries", "incidents", "releases", "probe_now", "alert_rules").forall(n => text.contains(s""""name":"$n"""")),
         text.contains("readOnlyHint"),
       )
     },
@@ -65,6 +65,19 @@ object OpsMcpSpec extends ZIOSpecDefault:
         apps._2.contains("\"app\":\"webjars\""), apps._2.contains("Deploy abc"),
         events._2.contains("crashed"),
         unknown._2.contains("isError\":true"), unknown._2.contains("watched apps: webjars"),
+      )
+    },
+    test("recent_logs filters the app's lines, and a malformed filter is a tool error that says why") {
+      for
+        _ <- ZIO.serviceWithZIO[Ops](_.state.update(s => s.copy(watched = Map(app -> w)).logged(app, List(
+          AppLine(at, "web.1", None, "INFO \"served\"", Some(Level.Info)),
+          AppLine(at, "web.1", None, "WARN \"pool exhausted\"", Some(Level.Warn)),
+        ), at)))
+        warn <- rpc("tools/call", """{"name":"recent_logs","arguments":{"app":"webjars","filter":"level:warn"}}""")
+        bad <- rpc("tools/call", """{"name":"recent_logs","arguments":{"app":"webjars","filter":"level:loud"}}""")
+      yield assertTrue(
+        warn._2.contains("pool exhausted"), !warn._2.contains("served"), warn._2.contains("\"matched\":1"),
+        bad._2.contains("isError\":true"), bad._2.contains("filter: unknown level 'loud'"),
       )
     },
     test("app_status answers for an app with no logs and no probe yet (heroku-ops watching itself: no drain, #16)") {

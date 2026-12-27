@@ -13,8 +13,7 @@ object Classifier:
   private val Memory = raw"Error (R1[45]) ".r.unanchored
   private val JsonLevel = raw""""level"\s*:\s*"(\w+)"""".r.unanchored
   private val TextError = raw"\b(ERROR|FATAL)\b".r.unanchored
-  private val TextWarning = raw"\b(WARN|WARNING|ERROR|FATAL)\b".r.unanchored
-  private val Warning = Set("WARN", "WARNING", "ERROR", "FATAL")
+  private val TextLevel = raw"\b(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\b".r
   private val Path = raw"""path="([^"?]*)\?[^"]*"""".r
   private val Fwd = raw"""fwd="[^"]*"""".r
   private val Millis = raw"(\d+)ms".r
@@ -43,12 +42,12 @@ object Classifier:
   /** The app's own line from a dyno (`web.1`), kept to put next to a timeout or 5xx (#24). */
   def appLine(m: LogMessage, at: Instant): Option[AppLine] =
     Option.when(m.source == "app" && isDyno(m.proc)):
-      AppLine(at, m.proc, AppRequestId.findFirstMatchIn(m.text).map(_.group(1)), appSample(m.text), warning(m.text))
+      AppLine(at, m.proc, AppRequestId.findFirstMatchIn(m.text).map(_.group(1)), appSample(m.text), level(m.text))
 
-  /** WARN or worse: a JSON line by its own `level`, a text line by the word. */
-  private def warning(text: String): Boolean = JsonLevel.findFirstMatchIn(text) match
-    case Some(m) => Warning(m.group(1).toUpperCase)
-    case None    => TextWarning.findFirstIn(text).isDefined
+  /** A JSON line by its own `level`, a text line by the most severe level word in it. */
+  private def level(text: String): Option[Level] = JsonLevel.findFirstMatchIn(text) match
+    case Some(m) => Level.parse(m.group(1))
+    case None    => TextLevel.findAllMatchIn(text).flatMap(m => Level.parse(m.group(1))).maxByOption(_.ordinal)
 
   def classify(m: LogMessage): List[Event] =
     if m.source == "heroku" && m.proc == "router" then router(m.text)

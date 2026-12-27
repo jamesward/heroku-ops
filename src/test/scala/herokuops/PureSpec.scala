@@ -63,6 +63,18 @@ object PureSpec extends ZIOSpecDefault:
           Classifier.appLine(LogMessage("heroku", "web.1", "State changed"), at).isEmpty,
         )
       },
+      test("an app line's level: a JSON line's own field, else the most severe level word of a text line") {
+        val at = Instant.parse("2026-11-03T05:41:00Z")
+        def level(text: String) = Classifier.appLine(LogMessage("app", "web.1", text), at).flatMap(_.level)
+        assertTrue(
+          level("""{"level":"warning","message":"slow"}""").contains(Level.Warn),
+          level("""{"level":"INFO","message":"an ERROR in the text"}""").contains(Level.Info),
+          level("""{"level":"notice","message":"x"}""").isEmpty,
+          level("2026-12-04 INFO retry after ERROR").contains(Level.Error),
+          level("DEBUG x").contains(Level.Debug),
+          level("plain").isEmpty,
+        )
+      },
       test("router timeout, crash and 5xx") {
         def sig(t: String) = Classifier.classify(LogMessage("heroku", "router", t)).collect { case Event.Observed(s, _, _) => s }
         assertTrue(
@@ -128,6 +140,56 @@ object PureSpec extends ZIOSpecDefault:
       test("samples drop query strings and control characters and are capped") {
         val s = Classifier.sample("at=info method=GET path=\"/a?token=secret\" x\u0007y" + "z" * 400)
         assertTrue(!s.contains("secret"), !s.contains('\u0007'), s.length == 300)
+      },
+    ),
+    suite("LogFilter")(
+      test("words, phrases, fields, AND, OR, NOT and parentheses") {
+        val at = Instant.parse("2026-11-03T05:41:00Z")
+        val lines = List(
+          AppLine(at, "web.1", Some("r1"), "INFO \"Http request served\" path=/health", Some(Level.Info)),
+          AppLine(at, "web.2", Some("r2"), "WARN \"Pool exhausted\" error: timeout", Some(Level.Warn)),
+          AppLine(at, "worker.1", None, "ERROR \"Poll failed\"", Some(Level.Error)),
+          AppLine(at, "web.1", None, "no level here: a TIMEOUT", None),
+        )
+        def picked(expression: String) =
+          LogFilter.parse(expression).map(f => lines.zipWithIndex.collect { case (l, i) if f.forall(_.matches(l)) => i })
+        assertTrue(
+          picked("") == Right(List(0, 1, 2, 3)),
+          picked("   ") == Right(List(0, 1, 2, 3)),
+          picked("timeout") == Right(List(1, 3)),
+          picked("level:warn") == Right(List(1, 2)),
+          picked("LEVEL:Warning") == Right(List(1, 2)),
+          picked("dyno:web") == Right(List(0, 1, 3)),
+          picked("dyno:web.1") == Right(List(0, 3)),
+          picked("request_id:r2") == Right(List(1)),
+          picked("\"pool exhausted\"") == Right(List(1)),
+          picked("pool exhausted") == Right(List(1)),
+          picked("level:warn dyno:web") == Right(List(1)),
+          picked("level:warn AND dyno:web") == Right(List(1)),
+          picked("poll OR health") == Right(List(0, 2)),
+          picked("dyno:web (timeout OR health) -\"no level\"") == Right(List(0, 1)),
+          picked("NOT dyno:web") == Right(List(2)),
+          picked("not (level:info or level:error) dyno:web") == Right(List(3)),
+          picked("level:warn -level:error") == Right(List(1)),
+          picked("\"or\"") == Right(List(1, 2)),
+          picked("dyno:\"worker.1\"") == Right(List(2)),
+          picked("\"level here:\"") == Right(List(3)),
+          picked("- timeout") == Right(Nil),
+        )
+      },
+      test("a malformed expression says what is wrong") {
+        def error(expression: String) = LogFilter.parse(expression).left.toOption.getOrElse("")
+        assertTrue(
+          error("level:loud").startsWith("unknown level 'loud'; levels: trace, debug"),
+          error("https://x").startsWith("unknown field 'https'"),
+          error("level:").contains("has no value"),
+          error("(a OR b").contains("no closing ')'"),
+          error("a)").contains("')' without its '('"),
+          error("\"open").contains("no closing '\"'"),
+          error("a OR").contains("ends where a term was expected"),
+          error("OR a").contains("needs a term before it"),
+          error("x" * (LogFilter.MaxLength + 1)).contains("longer than"),
+        )
       },
     ),
     suite("Secrets")(

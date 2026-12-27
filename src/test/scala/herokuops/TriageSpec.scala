@@ -156,6 +156,34 @@ object TriageSpec extends ZIOSpecDefault:
         st.record(app, List(h12), at).logged(app, List(AppLine(at, "web.1", None, s"l$i")), at)
       assertTrue(lines.appLines(app).kept.size == AppLines.KeptLines, lines.appLines(app).recent.size <= 31, lines.appLines(app).kept.last.line == "l1000")
     },
+    test("recent_logs: the newest matching lines, oldest first, bounded by limit, minutes and characters; the log is bounded per app") {
+      def line(i: Int) =
+        val at = now.minusSeconds(2500 - i)
+        AppLine(at, if i % 2 == 0 then "web.1" else "web.2", Some(s"rid-$i"), s"line $i ${"x" * 200}", Some(if i % 10 == 0 then Level.Error else Level.Info))
+      val s = (0 until 2500).foldLeft(base)((st, i) => st.logged(app, List(line(i)), now.minusSeconds(2500 - i)))
+      val errors = LogFilter.parse("level:error dyno:web.1").toOption.flatten
+      val all = Triage.logs(s, w, None, None, 10, now)
+      val picked = Triage.logs(s, w, errors, None, 5, now)
+      val lastMinute = Triage.logs(s, w, None, Some(1), 500, now)
+      val big = Triage.logs(s, w, None, None, 500, now)
+      assertTrue(
+        s.appLines(app).log.size == AppLines.LogLines,
+        all.keptSince.contains(now.minusSeconds(2000)),
+        all.matched == AppLines.LogLines,
+        all.lines.map(_.line.split(' ')(1).toInt) == (2490 until 2500).toList,
+        all.note.exists(_.startsWith(s"${AppLines.LogLines - 10} older matching lines left out")),
+        picked.lines.map(_.line.split(' ')(1).toInt) == List(2450, 2460, 2470, 2480, 2490),
+        picked.lines.forall(l => l.level.contains("error") && l.dyno == "web.1"),
+        picked.lines.head.requestId.contains("rid-2450"),
+        picked.matched == 200,
+        lastMinute.lines.size == 60,
+        lastMinute.note.isEmpty,
+        big.lines.map(_.line.length + 80).sum <= Triage.LogsBudget,
+        big.lines.size < 500,
+        big.lines.last.line.startsWith("line 2499"),
+        Triage.logs(base, w, None, None, 10, now) == Logs("webjars", Nil, 0, None),
+      )
+    },
     test("recent events are bounded per app") {
       val s = (1 to 300).foldLeft(base)((st, i) => st.record(app, List(Event.Observed(Signal.AppError, s"e$i")), now))
       assertTrue(s.recent(app).size == OpsState.RecentPerApp, s.recent(app).last.sample == "e300")
