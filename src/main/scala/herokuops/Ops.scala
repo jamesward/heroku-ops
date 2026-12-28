@@ -146,7 +146,7 @@ final case class Ops(state: Ref[OpsState], client: Client, settings: Settings, o
 
   private def deliver(alert: Alert, w: Watched, s: OpsState, at: Instant): UIO[Unit] =
     val build = s.builds.get(alert.app).filter(_ => alert.reasons.exists(_.signal == Signal.BuildFailed))
-    val text = IncidentText.build(alert, w, s.releases.get(alert.app).flatMap(_.headOption), s.since, s.app(alert.app).lastMemory, build)
+    val text = IncidentText.build(alert, w, s.releases.getOrElse(alert.app, Nil), s.since, s.app(alert.app).lastMemory, build)
     System.env(tokenVar(alert.app)).orDie.flatMap: token =>
       (w.routine, token) match
         case (Some(id), Some(t)) =>

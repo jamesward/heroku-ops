@@ -1,18 +1,25 @@
 package herokuops
 
-import java.time.Instant
+import java.time.{Duration, Instant}
 import java.time.temporal.ChronoUnit
 
 /** The text fired at an app's routine. Built only from whitelisted fields, already truncated and quoted: it says what
   * happened and never what to do (DESIGN.md 9 in the factory repo). */
 object IncidentText:
-  /** `since` is when heroku-ops started: no release seen since then isn't the same as no deploy, and an alert within
-    * [[Detector.Repeat]] of it may repeat one fired before the restart (#23), so the text says so. `memory` is the app's latest
-    * `log-runtime-metrics` sample, reported for a memory alert. `build` is the app's latest failed build, for a buildfailed alert. */
-  def build(alert: Alert, w: Watched, release: Option[Release], since: Instant, memory: Option[MemoryReading], build: Option[BuildOutput] = None): String =
+  /** Releases this long before detection are listed with the last one: a condition that lasts the window before it alerts started
+    * after an earlier release, not the newest (javadoccentral#285: 503s began after v277, and the alert came 7 s after v278). */
+  val RecentReleases: Duration = Duration.ofMinutes(Detector.WindowMinutes + 5)
+
+  /** `releases` are the app's releases seen, in any order. `since` is when heroku-ops started: no release seen since then isn't the
+    * same as no deploy, and an alert within [[Detector.Repeat]] of it may repeat one fired before the restart (#23), so the text says so.
+    * `memory` is the app's latest `log-runtime-metrics` sample, reported for a memory alert. `build` is the app's latest failed build, for a buildfailed alert. */
+  def build(alert: Alert, w: Watched, releases: List[Release], since: Instant, memory: Option[MemoryReading], build: Option[BuildOutput] = None): String =
     val signals = alert.reasons.map(_.text).mkString(", ")
-    val rel = release.fold(s"none seen since heroku-ops started at ${since.truncatedTo(ChronoUnit.SECONDS)} (history is in memory)"): r =>
-      s"v${r.version} at ${r.at.truncatedTo(ChronoUnit.SECONDS)}: ${r.description}"
+    def showRelease(r: Release) = s"v${r.version} at ${r.at.truncatedTo(ChronoUnit.SECONDS)}: ${r.description}"
+    val newest = releases.sortBy(_.at).reverse
+    val rel = newest.headOption.fold(s"none seen since heroku-ops started at ${since.truncatedTo(ChronoUnit.SECONDS)} (history is in memory)")(showRelease)
+    val earlier = newest.drop(1).filterNot(_.at.isBefore(alert.at.minus(RecentReleases)))
+    val before = if earlier.isEmpty then "" else s"\nearlier releases in the ${RecentReleases.toMinutes} minutes before detection: ${earlier.map(showRelease).mkString("; ")}"
     val mem = memory.filter(_ => alert.reasons.exists(_.signal == Signal.Memory)).fold("")(m => s"\nlatest memory sample: ${describe(m)}")
     val samples = alert.samples.map(s => s"> ${s.replace('\n', ' ')}").mkString("\n")
     val output = build.fold(""): b =>
@@ -28,7 +35,7 @@ object IncidentText:
        |repo: ${w.repo}
        |detected: ${alert.at.truncatedTo(ChronoUnit.SECONDS)}
        |signals in the last ${Detector.WindowMinutes} minutes: $signals
-       |last release: $rel$mem$restarted
+       |last release: $rel$before$mem$restarted
        |conditions that start in the next ${OpsState.FoldWindow.toMinutes} minutes are added to this incident (the incidents tool) instead of starting another run
        |sample log lines (quoted, truncated):
        |$samples$output""".stripMargin.take(8000)

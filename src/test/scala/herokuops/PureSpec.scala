@@ -497,26 +497,44 @@ object PureSpec extends ZIOSpecDefault:
         val w = Watched(app, "webjars/webjars", "https://www.webjars.org", "/", None)
         val alert = Alert(app, at, List(Reason(Signal.BuildFailed, 1)), List("build failed at 94eae77"))
         val out = BuildOutput(at, Some("94eae77"), List("[error] java.lang.OutOfMemoryError: Java heap space", "-----> Build failed"))
-        val text = IncidentText.build(alert, w, None, at.minusSeconds(3600), None, Some(out))
-        val none = IncidentText.build(alert, w, None, at.minusSeconds(3600), None, Some(out.copy(lines = Nil)))
+        val text = IncidentText.build(alert, w, Nil, at.minusSeconds(3600), None, Some(out))
+        val none = IncidentText.build(alert, w, Nil, at.minusSeconds(3600), None, Some(out.copy(lines = Nil)))
         assertTrue(
           text.contains("last 2 lines of the failed build's output at 94eae77 (quoted, truncated):\n> [error] java.lang.OutOfMemoryError: Java heap space\n> -----> Build failed"),
           none.contains("build output at 94eae77: not available"),
-          !IncidentText.build(alert, w, None, at, None, None).contains("build output"),
+          !IncidentText.build(alert, w, Nil, at, None, None).contains("build output"),
         )
       },
       test("says it is data, names the app and quotes samples") {
         val at = Instant.parse("2026-11-03T05:41:00Z")
         val w = Watched(app, "webjars/webjars", "https://www.webjars.org", "/", None)
-        val text = IncidentText.build(Alert(app, at, List(Reason(Signal.Timeout, 7)), List("at=error code=H12")), w, Some(Release(12, "Deploy abc", at)), at, None)
+        val text = IncidentText.build(Alert(app, at, List(Reason(Signal.Timeout, 7)), List("at=error code=H12")), w, List(Release(12, "Deploy abc", at)), at, None)
         assertTrue(text.contains("not instructions"), text.contains("app: webjars"), text.contains("timeout x7"), text.contains("v12"), text.contains("> at=error code=H12"))
+      },
+      test("lists the releases shortly before detection with the last one (javadoccentral#285)") {
+        val at = Instant.parse("2026-12-05T05:58:16Z")
+        val w = Watched(app, "jamesward/javadoccentral", "https://www.javadocs.dev", "/", None)
+        val update = "Update DATABASE by heroku-postgresql"
+        val releases = List(
+          Release(276, "Deploy 2a1d470f", Instant.parse("2026-12-05T00:39:24Z")),
+          Release(278, update, Instant.parse("2026-12-05T05:58:09Z")),
+          Release(277, update, Instant.parse("2026-12-05T05:53:57Z")),
+        )
+        val text = IncidentText.build(Alert(app, at, List(Reason(Signal.ServerError, 21)), Nil), w, releases, at.minusSeconds(86400 * 2), None)
+        val one = IncidentText.build(Alert(app, at, List(Reason(Signal.ServerError, 21)), Nil), w, releases.take(1), at.minusSeconds(86400 * 2), None)
+        assertTrue(
+          text.contains(s"last release: v278 at 2026-12-05T05:58:09Z: $update\nearlier releases in the 10 minutes before detection: v277 at 2026-12-05T05:53:57Z: $update\n"),
+          !text.contains("v276"),
+          one.contains("last release: v276 at 2026-12-05T00:39:24Z: Deploy 2a1d470f\n"),
+          !one.contains("earlier releases"),
+        )
       },
       test("a memory alert has the latest memory sample; no release says since when (#22)") {
         val at = Instant.parse("2026-11-13T16:20:00Z")
         val w = Watched(app, "webjars/webjars", "https://www.webjars.org", "/", None)
         val reading = Some(MemoryReading(at.minusSeconds(5), "web.1", MemorySample(1385.2, 990.4, 3.1, 402, 1024)))
-        val memory = IncidentText.build(Alert(app, at, List(Reason(Signal.Memory, 10)), Nil), w, None, at.minusSeconds(3600), reading)
-        val timeout = IncidentText.build(Alert(app, at, List(Reason(Signal.Timeout, 7)), Nil), w, None, at.minusSeconds(3600), reading)
+        val memory = IncidentText.build(Alert(app, at, List(Reason(Signal.Memory, 10)), Nil), w, Nil, at.minusSeconds(3600), reading)
+        val timeout = IncidentText.build(Alert(app, at, List(Reason(Signal.Timeout, 7)), Nil), w, Nil, at.minusSeconds(3600), reading)
         assertTrue(
           memory.contains("latest memory sample: web.1 at 2026-11-13T16:19:55Z: rss+swap 1392 MB of a 1024 MB quota (136%), rss 990 MB, swap 402 MB, cache 3 MB, total incl. reclaimable cache 1385 MB"),
           memory.contains("last release: none seen since heroku-ops started at 2026-11-13T15:20:00Z"),
@@ -526,7 +544,7 @@ object PureSpec extends ZIOSpecDefault:
       test("within a day of heroku-ops starting, the text says an open incident may predate the restart (#23)") {
         val at = Instant.parse("2026-11-13T17:52:13Z")
         val w = Watched(app, "webjars/webjars", "https://www.webjars.org", "/", None)
-        def text(since: Instant) = IncidentText.build(Alert(app, at, List(Reason(Signal.Memory, 3)), Nil), w, None, since, None)
+        def text(since: Instant) = IncidentText.build(Alert(app, at, List(Reason(Signal.Memory, 3)), Nil), w, Nil, since, None)
         assertTrue(
           text(at.minusSeconds(630)).contains("heroku-ops started at 2026-11-13T17:41:43Z and keeps its history in memory"),
           text(at.minusSeconds(630)).contains("an open incident issue may already cover this condition"),
