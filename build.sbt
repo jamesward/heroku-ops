@@ -15,7 +15,7 @@ scalacOptions ++= Seq(
   "-Werror",
 )
 
-val zioVersion = "2.1.28"
+val zioVersion = "2.2.0"
 
 libraryDependencies ++= Seq(
   "dev.zio"   %% "zio"                 % zioVersion,
