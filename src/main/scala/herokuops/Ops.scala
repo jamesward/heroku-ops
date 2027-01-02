@@ -46,7 +46,8 @@ final case class Ops(state: Ref[OpsState], client: Client, settings: Settings, o
       case Some((app, _)) =>
         Clock.instant.flatMap: at =>
           Webhook.parse(body, at) match
-            case Left(why) => ZIO.logWarning(s"webhook not understood app=${app.value}: ${why.take(200)}").as(Outcome.Accepted)
+            // Signed by Heroku, so it's Heroku's format that changed, and an event is lost.
+            case Left(why) => ZIO.logError(s"webhook not understood app=${app.value}: ${why.take(200)}").as(Outcome.Accepted)
             case Right(results) =>
               val events = results.collect { case HookResult.Observed(sig, sample) => Event.Observed(sig, sample) }
               val release = results.collectFirst { case HookResult.Released(r) => r }
@@ -55,7 +56,7 @@ final case class Ops(state: Ref[OpsState], client: Client, settings: Settings, o
               state.update: s =>
                 val recorded = release.fold(s.record(app, events, at))(s.record(app, events, at).released(app, _))
                 (if dynoCrashed then recorded.dynoCrashed(app, at) else recorded).bump(t => t.copy(hooks = t.hooks + 1))
-              *> ZIO.foreachDiscard(builds)(buildFailed(app, _, at).forkDaemon)
+              *> ZIO.foreachDiscard(builds)(b => Ops.logDefect("recording a failed build")(buildFailed(app, b, at)).forkDaemon)
               .as(Outcome.Accepted)
 
   /** Reads the end of the failed build's output, then records the event with it, so the alert that follows can quote it. The webhook
@@ -86,18 +87,26 @@ final case class Ops(state: Ref[OpsState], client: Client, settings: Settings, o
       ZIO.foreachParDiscard(s.watched.values): w =>
         probe(w).flatMap(r => state.update(x => x.probed(w.app, r.ok).copy(lastProbe = x.lastProbe.updated(w.app, r))))
 
+  /** Reads the watched apps again. A failure keeps the last good list: WARN for one that passes (network, an HTTP 5xx), ERROR for one that
+    * stays until someone fixes it (a table that can't be read, a defect). */
   def refreshConfig: UIO[Unit] =
     val fetch = for
-      url <- ZIO.fromEither(URL.decode(settings.factoryUrl))
+      url <- ZIO.fromEither(URL.decode(settings.factoryUrl)).mapError(e => UnusableTable(s"FACTORY_URL: ${e.getMessage}"))
       response <- client.batched(Request.get(url))
       text <- response.body.asString
-      watched <- if response.status.isSuccess then ZIO.fromEither(FactoryTable.watched(text)).mapError(new RuntimeException(_))
-                 else ZIO.fail(new RuntimeException(s"HTTP ${response.status.code}"))
+      watched <- if response.status.isSuccess then ZIO.fromEither(FactoryTable.watched(text)).mapError(UnusableTable(_))
+                 else
+                   val why = s"HTTP ${response.status.code}"
+                   val passes = response.status.isServerError || response.status.code == 429
+                   ZIO.fail(if passes then RuntimeException(why) else UnusableTable(why))
     yield watched
     fetch.flatMap: watched =>
       Clock.instant.flatMap: at =>
         state.update(s => s.copy(watched = watched.map(w => w.app -> w).toMap, configLoadedAt = Some(at)))
-    .catchAllCause(c => ZIO.logWarningCause("could not refresh the watched apps; keeping the last good list", c))
+    .catchAllCause: c =>
+      val stays = c.isDie || c.failures.exists { case _: UnusableTable => true; case _ => false }
+      ZIO.logLevel(if stays then LogLevel.Error else LogLevel.Warning):
+        ZIO.logCause("could not refresh the watched apps; keeping the last good list", c)
 
   /** While an undelivered incident is recent, requests this app's own public `/alarm` (503), through the Heroku router, so the app's
     * failed-request alert fires (see `Alarm`). The address is the one the first request arrived on (`OpsRoutes.routes`). `active` holds whether the last tick had the alarm on, to log only the changes. */
@@ -119,15 +128,18 @@ final case class Ops(state: Ref[OpsState], client: Client, settings: Settings, o
 
   private def tokenVar(app: AppName) = s"FIRE_TOKEN_${app.value.toUpperCase.replace('-', '_')}"
 
-  /** Evaluates every app and fires the routine for each alert. */
+  /** Evaluates every app and fires the routine for each alert. An alert whose firing hits a defect is undelivered, so the alarm tells of it:
+    * the detector has already counted it as fired. `evaluatedAt` is what `/health` checks. */
   def evaluateAll: UIO[Unit] =
     Clock.instant.flatMap: at =>
       state.modify: s0 =>
         val s = s0.settle(at)
         val results = s.apps.map((name, st) => (name, Detector.evaluate(name, st, at)))
         val alerts = results.values.flatMap(_._2).toList
-        (alerts, s.copy(apps = results.map((n, r) => n -> r._1)))
-      .flatMap(alerts => ZIO.foreachDiscard(alerts)(fire(_, at)))
+        (alerts, s.copy(apps = results.map((n, r) => n -> r._1), evaluatedAt = Some(at)))
+      .flatMap: alerts =>
+        ZIO.foreachDiscard(alerts): alert =>
+          fire(alert, at).catchAllCause(c => unreached(alert, s"defect: ${c.squash.getClass.getSimpleName}", c).unless(c.isInterruptedOnly).unit)
 
   private def record(alert: Alert, delivery: Delivery): UIO[Unit] =
     state.update(_.incident(IncidentRecord(alert.at, alert.app, alert.reasons, alert.samples, delivery)))
@@ -160,11 +172,19 @@ final case class Ops(state: Ref[OpsState], client: Client, settings: Settings, o
         case (_, None) => unreached(alert, s"no ${tokenVar(alert.app)} config var")
 
   /** An incident the routine couldn't be told about is logged and recorded; `Alarm` makes the rest of the fallback. */
-  private def unreached(alert: Alert, why: String): UIO[Unit] =
-    ZIO.logError(s"incident not delivered app=${alert.app.value} signals=${alert.reasons.map(_.signal)} why=$why") *>
+  private def unreached(alert: Alert, why: String, cause: Cause[Nothing] = Cause.empty): UIO[Unit] =
+    ZIO.logErrorCause(s"incident not delivered app=${alert.app.value} signals=${alert.reasons.map(_.signal)} why=$why", cause) *>
       record(alert, Delivery.Undelivered(why))
 
+/** The watched apps table can't be used until someone fixes it or its address. */
+final class UnusableTable(why: String) extends RuntimeException(why)
+
 object Ops:
+  /** Runs background work, logging a defect at ERROR instead of letting it end the fiber: ZIO logs a fiber that dies only at DEBUG, so a
+    * loop would stop without a word. */
+  def logDefect(what: String)(work: UIO[Unit]): UIO[Unit] =
+    work.catchAllCause(c => ZIO.logErrorCause(s"$what failed", c).unless(c.isInterruptedOnly).unit)
+
   val live: ZLayer[Client & Settings, Nothing, Ops] = ZLayer.fromZIO:
     for
       started <- Clock.instant

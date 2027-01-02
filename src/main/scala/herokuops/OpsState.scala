@@ -47,7 +47,12 @@ final case class OpsState(
     appLines: Map[AppName, AppLines] = Map.empty,
     /** Each app's latest failed build, with the end of its output. */
     builds: Map[AppName, BuildOutput] = Map.empty,
+    /** When the detector last got through every app (`Ops.evaluateAll`). */
+    evaluatedAt: Option[Instant] = None,
 ):
+  /** Whether the evaluation loop has stopped or fails: then no incident fires, whatever the apps send. */
+  def stalled(now: Instant): Boolean = evaluatedAt.getOrElse(since).isBefore(now.minus(OpsState.StalledAfter))
+
   def app(name: AppName): AppState = apps.getOrElse(name, Detector.empty)
 
   def record(name: AppName, events: List[Event], at: Instant): OpsState =
@@ -119,6 +124,8 @@ object OpsState:
   val ReleasesPerApp = 10
   val IncidentsKept = 100
   val SamplesPerIncident = 10
+  /** Four missed evaluations (one every 30 s). */
+  val StalledAfter: Duration = Duration.ofMinutes(2)
   /** While an app's routine was told about an incident this recently, new conditions are added to that incident rather than starting a
     * second run: one javadocs outage started runs for `crash`, then `memory` a minute later and `apperror` four minutes later, all from
     * the same event and all writing to the same issue. Undelivered incidents don't hold this window, so a later alert can still deliver. */

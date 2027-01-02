@@ -13,15 +13,19 @@ object HerokuOps extends ZIOAppDefault:
       ZIO.fromOption(port.toIntOption).orDieWith(_ => IllegalStateException(s"PORT is not a number: $port"))
     .map(Server.Config.default.port(_).disableRequestStreaming(MaxRequestBytes))
 
+  /** Runs `tick` at every `interval`. One that hits a defect is logged, and the next one runs all the same. */
+  def loop(name: String, interval: Duration)(tick: UIO[Unit]): URIO[Scope, Unit] =
+    Ops.logDefect(name)(tick).schedule(Schedule.fixed(interval)).forkScoped.unit
+
   private val background: ZIO[Ops & Scope, Nothing, Unit] =
     for
       ops <- ZIO.service[Ops]
       _ <- ops.refreshConfig
-      _ <- ops.refreshConfig.schedule(Schedule.fixed(5.minutes)).forkScoped
-      _ <- ops.probeAll.schedule(Schedule.fixed(1.minute)).forkScoped
-      _ <- ops.evaluateAll.schedule(Schedule.fixed(30.seconds)).forkScoped
+      _ <- loop("refreshing the watched apps", 5.minutes)(ops.refreshConfig)
+      _ <- loop("probing the apps", 1.minute)(ops.probeAll)
+      _ <- loop("evaluating the apps", 30.seconds)(ops.evaluateAll)
       alarmOn <- Ref.make(false)
-      _ <- ops.alarmTick(alarmOn).schedule(Schedule.fixed(1.second)).forkScoped
+      _ <- loop("the alarm", 1.second)(ops.alarmTick(alarmOn))
     yield ()
 
   /** JSON logs (one event per line, `request_id` from the router's `X-Request-ID` on every entry made while a request is handled).
@@ -31,7 +35,7 @@ object HerokuOps extends ZIOAppDefault:
   /** Every route, with the request id on its log entries: `/mcp` and unmatched paths behind the guard, Heroku's drains and webhooks,
     * `/alarm` and `/health` not (see `HerokuOpsGuard`). */
   val app: Routes[Ops & Settings & Guard, Response] =
-    (OpsRoutes.routes @@ OpsRoutes.requestId) ++ HerokuOpsGuard(OpsMcp.routes)
+    (OpsRoutes.routes @@ OpsRoutes.logDefects @@ OpsRoutes.requestId) ++ HerokuOpsGuard(OpsMcp.routes)
 
   def run =
     (background *> Server.serve(app))

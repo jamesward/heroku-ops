@@ -29,6 +29,11 @@ object HerokuOpsSpec extends ZIOSpecDefault:
   private val setup = ZIO.serviceWithZIO[Ops](_.state.update(_.copy(watched = Map(app -> watched))))
   private val drainSecret = Secrets.derive(master, Secrets.Kind.Drain, app)
 
+  private given CanEqual[LogLevel, LogLevel] = CanEqual.derived
+
+  private def errors(message: String) =
+    ZTestLogger.logOutput.map(_.filter(e => e.logLevel == LogLevel.Error && e.message().startsWith(message)))
+
   def spec = suite("heroku-ops")(
     test("reading build output keeps the end of a long stream (projects#68)") {
       val log = (1 to 20000).map(i => s"line $i").mkString("\n") + "\n"
@@ -141,6 +146,90 @@ object HerokuOpsSpec extends ZIOSpecDefault:
         withoutUrl <- hits.get
       yield assertTrue(before == 0, during == 2, on, after == 2, !off, withoutUrl == 2)
     }.provideSomeLayer[Ops](ZLayer.succeed(Server.Config.default.onAnyOpenPort) >>> Server.live),
+    test("a defect in a tick is logged at ERROR with its cause and the loop goes on; /health is a 503 once evaluations stop") {
+      val health = OpsRoutes.routes.runZIO(Request.get(URL(Path.root / "health")))
+      val broken = Map(app -> (null: AppState | Null).asInstanceOf[AppState])
+      for
+        ops <- ZIO.service[Ops]
+        _ <- setup
+        _ <- ops.state.update(_.copy(apps = broken))
+        _ <- HerokuOps.loop("evaluating the apps", 30.seconds)(ops.evaluateAll)
+        _ <- TestClock.adjust(3.minutes)
+        failed <- errors("evaluating the apps failed")
+        stalled <- health
+        stalledBody <- stalled.body.asString
+        _ <- ops.state.update(_.copy(apps = Map.empty))
+        _ <- TestClock.adjust(1.minute)
+        recovered <- health
+      yield assertTrue(
+        failed.size > 1, failed.forall(_.cause.dieOption.exists(_.isInstanceOf[NullPointerException])),
+        stalled.status.code == 503, stalledBody.contains("\"status\":\"stalled\""), recovered.status.code == 200,
+      )
+    },
+    test("an alert whose firing hits a defect is undelivered, logged with its cause, and the other alerts still go out") {
+      val other = AppName.parse("javadocs").toOption.get
+      // No list of releases: a NullPointerException when the incident's text is built.
+      val releases = Map(app -> (null: List[Release] | Null).asInstanceOf[List[Release]])
+      for
+        ops <- ZIO.service[Ops]
+        at <- Clock.instant
+        crashed = List(Event.Observed(Signal.Crash, "State changed from up to crashed"))
+        _ <- ops.state.update(_.copy(watched = Map(app -> watched, other -> watched.copy(app = other)), releases = releases).record(app, crashed, at).record(other, crashed, at))
+        _ <- ops.evaluateAll
+        s <- ops.state.get
+        logged <- errors("incident not delivered")
+        whys = s.incidents.collect { case IncidentRecord(_, a, _, _, Delivery.Undelivered(why), _) => a -> why }.toMap
+      yield assertTrue(
+        whys.get(app).contains("defect: NullPointerException"), whys.get(other).exists(_.startsWith("no routine id")),
+        logged.size == 2, logged.exists(_.cause.isDie), s.evaluatedAt.contains(at),
+      )
+    },
+    test("interrupting background work logs nothing") {
+      for
+        _ <- Ops.logDefect("work")(ZIO.interrupt)
+        fiber <- Ops.logDefect("work")(ZIO.never).fork
+        _ <- fiber.interrupt
+        logged <- errors("work failed")
+      yield assertTrue(logged.isEmpty)
+    },
+    test("a failed refresh of the watched apps is WARN when it passes by itself, ERROR when someone has to fix it") {
+      val table = "### Watched Heroku apps\n| App | Repo |\n|---|---|\n| `webjars` | only two cells |\n"
+      def levels(path: String) =
+        for
+          port <- ZIO.serviceWithZIO[Server](_.port)
+          ops <- ZIO.service[Ops]
+          before <- ZTestLogger.logOutput.map(_.size)
+          _ <- ops.copy(settings = Settings(s"http://localhost:$port/$path", master)).refreshConfig
+          out <- ZTestLogger.logOutput
+        yield out.drop(before).filter(_.message().startsWith("could not refresh")).filterNot(_.cause.isEmpty).map(_.logLevel)
+      for
+        _ <- Server.install(Routes(
+          Method.GET / "down" -> Handler.fromResponse(Response.status(Status.ServiceUnavailable)),
+          Method.GET / "moved" -> Handler.fromResponse(Response.status(Status.NotFound)),
+          Method.GET / "changed" -> Handler.fromResponse(Response.text(table)),
+        ))
+        down <- levels("down")
+        moved <- levels("moved")
+        changed <- levels("changed")
+      yield assertTrue(down == Chunk(LogLevel.Warning), moved == Chunk(LogLevel.Error), changed == Chunk(LogLevel.Error))
+    }.provideSomeLayer[Ops](ZLayer.succeed(Server.Config.default.onAnyOpenPort) >>> Server.live),
+    test("a request's defect is logged once at ERROR, with its cause and request_id, and answered 500") {
+      val id = "f9ed4675-f1c5-3513-c61a-3b3b4e25b4c0"
+      val drain = Request.post(URL(Path.root / "drain").addQueryParam("app", app.value), Body.empty).addHeader("X-Request-ID", id)
+      val boom = HerokuOpsGuard(Routes(Method.GET / "boom" -> handler(ZIO.dieMessage("boom").as(Response.ok))))
+      for
+        ops <- ZIO.service[Ops]
+        _ <- setup
+        // No settings: a NullPointerException in the real `/drain`.
+        broken = ops.copy(settings = (null: Settings | Null).asInstanceOf[Settings])
+        response <- HerokuOps.app.runZIO(drain).provideSomeLayer[Settings & com.jamesward.zio_http_guard.guard.Guard & Scope](ZLayer.succeed(broken))
+        guarded <- boom.runZIO(Request.get(URL(Path.root / "boom")).addHeader("X-Request-ID", id))
+        logged <- ZTestLogger.logOutput.map(_.filter(_.logLevel == LogLevel.Error))
+      yield assertTrue(
+        response.status.code == 500, guarded.status.code == 500, logged.size == 2,
+        logged.forall(e => e.cause.isDie && e.annotations.get("request_id").contains(id)),
+      )
+    }.provideSomeLayer[Ops & Scope](ZLayer.succeed(Settings("http://unused", master)) ++ HerokuOpsGuard.layer),
     test("a drain from an unknown app is a 404") {
       for
         _ <- setup
@@ -176,11 +265,15 @@ object HerokuOpsSpec extends ZIOSpecDefault:
         _ <- setup
         bad <- post("/hook?app=webjars", payload, Headers("Heroku-Webhook-Hmac-SHA256", "nope"))
         good <- post("/hook?app=webjars", payload, Headers("Heroku-Webhook-Hmac-SHA256", sig))
+        changed = """{"kind":"something else"}""".getBytes(UTF_8)
+        _ <- post("/hook?app=webjars", changed, Headers("Heroku-Webhook-Hmac-SHA256", Base64.getEncoder.encodeToString(mac.doFinal(changed))))
+        lost <- errors("webhook not understood app=webjars")
         s <- ZIO.serviceWithZIO[Ops](_.state.get)
         at <- Clock.instant
       yield assertTrue(
         bad.status.code == 401,
         good.status.code == 204,
+        lost.size == 1, // signed, so Heroku changed its format
         Detector.evaluate(app, s.app(app), at)._2.exists(_.reasons.map(_.signal) == List(Signal.ReleaseFailed)),
       )
     },

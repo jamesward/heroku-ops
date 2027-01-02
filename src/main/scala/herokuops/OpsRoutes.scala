@@ -12,6 +12,7 @@ final case class Health(
     status: String,
     startedAt: Instant,
     configLoadedAt: Option[Instant],
+    evaluatedAt: Option[Instant],
     watchedApps: Int,
     drainBatches: Long,
     logLines: Long,
@@ -30,6 +31,8 @@ object OpsRoutes:
     case Outcome.UnknownApp   => Response.status(Status.NotFound)
     case Outcome.Unauthorized => Response.status(Status.Unauthorized)
 
+  /** 503 (`stalled`) when the apps haven't been evaluated for a while: nothing else shows that no incident can fire. Undelivered incidents
+    * (`degraded`) stay a 200, as `/alarm` tells of those. */
   private val health: ZIO[Ops, Nothing, Response] =
     for
       ops <- ZIO.service[Ops]
@@ -38,9 +41,10 @@ object OpsRoutes:
       rt = java.lang.Runtime.getRuntime
       mb = 1024L * 1024
       late = Alarm.undelivered(s, now, Alarm.Listed).take(10)
-    yield Response(body = Body.from(Health(
-      if late.isEmpty then "ok" else "degraded",
-      Instant.ofEpochMilli(ManagementFactory.getRuntimeMXBean.getStartTime), s.configLoadedAt, s.watched.size,
+      stalled = s.stalled(now)
+    yield Response(status = if stalled then Status.ServiceUnavailable else Status.Ok, body = Body.from(Health(
+      if stalled then "stalled" else if late.isEmpty then "ok" else "degraded",
+      Instant.ofEpochMilli(ManagementFactory.getRuntimeMXBean.getStartTime), s.configLoadedAt, s.evaluatedAt, s.watched.size,
       s.stats.drainBatches, s.stats.logLines, s.stats.rejected, s.stats.hooks, s.stats.fires, s.stats.fireFailures,
       (rt.totalMemory - rt.freeMemory) / mb, rt.maxMemory / mb, late,
     )))
@@ -78,6 +82,11 @@ object OpsRoutes:
         ops.ownUrl.update(_.orElse(Alarm.ownUrl(req.rawHeader("Host"), req.rawHeader("X-Forwarded-Proto")))).as((req, ())))
 
   val routes: Routes[Ops, Response] = tables @@ learnOwnUrl
+
+  /** Logs a handler's defect (ERROR, with its cause) and answers 500, as zio-http does, but inside the middleware applied after it: zio-http
+    * logs it outside all of them, without their annotations (`request_id`, the guard's `client_ip`). */
+  val logDefects: Middleware[Any] = new Middleware[Any]:
+    def apply[Env, Err](routes: Routes[Env, Err]): Routes[Env, Err] = routes.transform(_.sandbox)
 
   /** Puts the router's `X-Request-ID` on every log entry made while the request is handled (zen-of-projects "Production Servers"). */
   val requestId: Middleware[Any] =

@@ -36,4 +36,4 @@ object HerokuOpsGuard:
   /** `routes` behind the guard, with the request id inside it. The guard adds a `404` for every path that isn't a route, so it judges
     * scanners' paths too. */
   def apply[Env](routes: Routes[Env, Response]): Routes[Env & Guard, Response] =
-    routes @@ OpsRoutes.requestId @@ Guard.fromEnvironment
+    routes @@ OpsRoutes.logDefects @@ OpsRoutes.requestId @@ Guard.fromEnvironment
