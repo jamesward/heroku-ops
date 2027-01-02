@@ -10,7 +10,8 @@ object AlertRules:
        |- timeout: H12 request timeout (${Detector.threshold(Signal.Timeout)})
        |- routererror: H11, H13, H14, H17, H19-H23, H99 (${Detector.threshold(Signal.RouterError)})
        |- servererror: 5xx from the app, at least ${Detector.ServerErrorMinimum} and ${(Detector.ServerErrorRatio * 100).toInt}% of requests; when ${(Detector.SheddingShare * 100).toInt}% of them are 503s answered by the app (not router H-codes), however slow, it is the app's own "unavailable, retry" answer, and it alerts only once 5xx are in all ${Detector.WindowMinutes} minutes of the window; when they are also answered within ${Classifier.FastMillis} ms while the busiest minute has ${Detector.BurstFactor.toInt}× the earlier requests per minute, the alert says it is the app shedding a burst
-       |- apperror: ERROR or FATAL log lines; a JSON line counts by its "level" field only (${Detector.threshold(Signal.AppError)})
+       |- apperror: ERROR log lines, and FATAL in a plain text line; a JSON line counts by its "level" field only (${Detector.threshold(Signal.AppError)})
+       |- appfatal: a JSON log line whose "level" is FATAL: the app says something is broken until a person fixes it (${Detector.threshold(Signal.AppFatal)})
        |- probedown: ${Detector.DownAfterFailures} probe failures in a row (one probe a minute); up again after ${Detector.UpAfterSuccesses} successes
        |Not problems: 4xx, slow requests, H15 idle connections, H18/H27 client disconnects, "Process exited with status N" (only "to crashed" counts).
        |An alert fires when a condition starts. It alerts again only when it starts after ${Detector.Cooldown.toMinutes} minutes without it (a condition that flaps, dipping under its threshold for a minute or two, alerts once), or ${Detector.Repeat.toHours} hours after its last alert if it never stops.

@@ -26,7 +26,7 @@ object RoutineId:
 
 /** Something a log line, webhook or probe says about an app. */
 enum Signal derives CanEqual:
-  case Crash, Timeout, RouterError, ServerError, Memory, AppError, ProbeDown, ReleaseFailed, BuildFailed
+  case Crash, Timeout, RouterError, ServerError, Memory, AppError, AppFatal, ProbeDown, ReleaseFailed, BuildFailed
 
 /** A `log-runtime-metrics` memory sample (`sample#memory_*`, every 20 s per dyno), in MB. */
 final case class MemorySample(total: Double, rss: Double, cache: Double, swap: Double, quota: Double) derives CanEqual:

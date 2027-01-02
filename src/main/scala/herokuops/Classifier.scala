@@ -102,9 +102,12 @@ object Classifier:
     yield Event.Measured(dyno, MemorySample(total, rss, cache, swap, quota))
 
   /** A structured (JSON) line is an error by its own `level` only: a WARN whose cause quotes Postgres' `FATAL: …` isn't one. Plain text lines
-    * have no level field, so for them the words ERROR or FATAL count. */
+    * have no level field, so for them the words ERROR or FATAL count. A JSON line at `FATAL` is its own signal: the app says that
+    * something is broken for everyone until a person fixes it (a key that's refused, a service it can't reach), which a quiet app may log
+    * only once or twice in five minutes. A text line's FATAL stays an error: Postgres' own `FATAL: …` is quoted in text lines too. */
   private def app(text: String): List[Event] =
-    val isError = JsonLevel.findFirstMatchIn(text) match
-      case Some(m) => m.group(1).equalsIgnoreCase("ERROR") || m.group(1).equalsIgnoreCase("FATAL")
-      case None    => TextError.findFirstIn(text).isDefined
-    if isError then List(Event.Observed(Signal.AppError, appSample(text))) else Nil
+    val signal = JsonLevel.findFirstMatchIn(text) match
+      case Some(m) if m.group(1).equalsIgnoreCase("FATAL") => Some(Signal.AppFatal)
+      case Some(m)                                          => Option.when(m.group(1).equalsIgnoreCase("ERROR"))(Signal.AppError)
+      case None                                             => Option.when(TextError.findFirstIn(text).isDefined)(Signal.AppError)
+    signal.map(s => Event.Observed(s, appSample(text))).toList

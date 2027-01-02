@@ -75,7 +75,7 @@ object Detector:
   /** How many of a signal in the window raise an alert. */
   private val Thresholds: Map[Signal, Int] = Map(
     Signal.Crash -> 1, Signal.ReleaseFailed -> 1, Signal.BuildFailed -> 1,
-    Signal.Memory -> 3, Signal.Timeout -> 5, Signal.RouterError -> 5, Signal.AppError -> 10,
+    Signal.Memory -> 3, Signal.Timeout -> 5, Signal.RouterError -> 5, Signal.AppError -> 10, Signal.AppFatal -> 1,
   )
   /** 5xx are rare in practice (none in hours of webjars, file-service, javadocs and semver traffic), so a few are news. */
   val ServerErrorMinimum = 5

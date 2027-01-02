@@ -125,6 +125,15 @@ object PureSpec extends ZIOSpecDefault:
         val warnWithErrorTrace = """{"level":"WARN","message":"Index load failed","cause":"java.sql.SQLTransientConnectionException: ERROR at line 3"}"""
         assertTrue(n(warnWithFatalCause) == 0, n(warnWithErrorTrace) == 0, n("""{"level":"FATAL","message":"x"}""") == 1, n("FATAL: role is not permitted") == 1)
       },
+      test("a JSON line at FATAL is its own signal, which alerts at once; a text line's FATAL is an error") {
+        def signals(t: String) = Classifier.classify(LogMessage("app", "web.1", t)).collect { case Event.Observed(s, _, _) => s }
+        assertTrue(
+          signals("""{"level":"FATAL","message":"helper: the model refused the platform's key"}""") == List(Signal.AppFatal),
+          signals("""{"level":"ERROR","message":"x"}""") == List(Signal.AppError),
+          signals("FATAL: role is not permitted") == List(Signal.AppError),
+          Detector.threshold(Signal.AppFatal) == 1,
+        )
+      },
       test("a JSON error's sample has its fields, the stack trace's first line and frame, and only the names of the rest (#26)") {
         val trace = "com.jamesward.zio_mavencentral.MavenCentral$UnknownError: 400\n\tat com.jamesward.zio_mavencentral.MavenCentral$UnknownError$.apply(MavenCentral.scala:144)\n" +
           (1 to 40).map(i => s"\tat zio.internal.FiberRuntime.runLoop(FiberRuntime.scala:$i)").mkString("\n")

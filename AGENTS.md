@@ -29,7 +29,8 @@ Tuned on real traffic (2026-11-03): `heroku logs -n 1500` dumps of webjars, webj
 | Router faults H11, H13, H14, H17, H19-H23, H99 | 5 |
 | 5xx from the app | 5 and at least 1% of requests |
 | The same, when 90% of them are 503s answered by the app (the router's `at=info`, any service time; not H-code errors such as H12 or H18): its own "unavailable, retry" answer (#28, projects#86) | only once 5xx are in all 5 minutes of the window |
-| App `ERROR`/`FATAL` log lines (a JSON line by its `level` field only) | 10 |
+| App `ERROR` log lines, and `FATAL` in a text line (a JSON line by its `level` field only) | 10 |
+| A JSON app line at `FATAL` (`appfatal`): the app says something is broken for everyone until a person fixes it, such as a key its service refuses. A quiet app may log that once or twice in 5 minutes, below the 10 of `apperror` (partykidsonly's helper, 2027-01-02: every turn failed on a refused Bedrock key, 2 lines a turn) | 1 |
 | Probe: 3 failures in a row (1 per minute) | down until 2 successes |
 
 A condition alerts when it starts. It alerts again only when it starts after 30 minutes without it (not found, not even held), or 24 hours after its last alert if it never stops (`AppState.lastSeen`). A condition that flaps, dipping under its threshold for a minute or two, so alerts once: before, one that came back 33 minutes after its alert fired a second routine run although it had never stopped (projects#86).
