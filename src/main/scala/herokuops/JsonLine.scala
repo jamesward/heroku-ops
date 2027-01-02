@@ -13,6 +13,8 @@ import zio.json.ast.Json
 object JsonLine:
   private val Known = Set("timestamp", "level", "message", "error", "cause", "stack_trace", "request_id", "thread")
   private val Identifier = raw"[A-Za-z0-9_.:/@+-]{1,40}".r
+  /** A router id is a 36-character UUID; a client's own may be up to 200 characters, which would crowd the 300-character sample. */
+  private val MaxIdShown = 64
   private val Sensitive = raw"(?i).*(ip|addr|host|fwd|forward|token|secret|pass|key|auth|cookie|session|mail|user|phone).*".r
 
   def sample(text: String): Option[String] =
@@ -31,7 +33,7 @@ object JsonLine:
         str("error").map(e => s"error: ${e.take(120)}"),
         cause,
         frame,
-        str("request_id").filter(Identifier.matches).map(r => s"request_id=$r"),
+        str("request_id").filter(RequestRef.validId).map(r => s"request_id=${if r.length <= MaxIdShown then r else r.take(40) + "…"}"),
         Option.when(shown.nonEmpty)(shown.mkString(" ")),
         Option.when(named.nonEmpty)(s"fields: ${named.mkString(", ")}"),
         str("timestamp").filter(Identifier.matches),

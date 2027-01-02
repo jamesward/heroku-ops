@@ -27,6 +27,14 @@ final case class AppLine(at: Instant, dyno: String, requestId: Option[String], l
 /** Which request a router line is about: its `dyno=`, `request_id=` and `path=` (without the query string) fields. */
 final case class RequestRef(dyno: Option[String], requestId: Option[String], path: Option[String] = None) derives CanEqual
 
+object RequestRef:
+  /** Heroku's `X-Request-ID`: a UUID the router makes, or a client's own of 20 to 200 ASCII letters, digits or `+/=-` (the router
+    * replaces any other). At least one letter or digit, so a placeholder such as `-`, which some apps logged for a request without one,
+    * can't join unrelated lines under one id. */
+  private val ValidId = raw"(?=[+/=-]*[A-Za-z0-9])[A-Za-z0-9+/=-]{20,200}".r
+
+  def validId(id: String): Boolean = ValidId.matches(id)
+
 /** A timeout or 5xx router line, which the app's lines are matched against: by request id, or by dyno and time. */
 final case class Anchor(at: Instant, request: RequestRef):
   def dyno: Option[String] = request.dyno

@@ -20,8 +20,10 @@ object Classifier:
   private val Control = raw"[\p{Cntrl}&&[^\t]]".r
   private val MemoryField = raw"sample#memory_(total|rss|cache|swap|quota)=(\d+(?:\.\d+)?)MB".r
   private val Dyno = raw"[a-z][a-z0-9_]*\.\d{1,4}".r
-  private val RequestId = raw"[A-Za-z0-9-]{1,64}".r
-  private val AppRequestId = raw"""(?:"request_id"\s*:\s*"|\brequest_id=)([A-Za-z0-9-]{1,64})""".r.unanchored
+  private val AppRequestId = raw"""(?:"request_id"\s*:\s*"|\brequest_id=)([^"\s]{1,201})""".r.unanchored
+  /** What a Blood native binary writes to stderr when it dies: a trap (`blood trap: bounds_check in …`), an uncaught failure of `main`
+    * (`blood failure: <Type>`) or a signal (`blood crash: …`), perhaps followed by lines of bare addresses. Blood has no panic. */
+  private val BloodCrash = raw"^\s*blood (?:trap|failure|crash):".r.unanchored
 
   /** Router errors that mean the app can't serve. The rest (H15 idle connection on a websocket, H18 and H27 a client that
     * left, H25, H31) are routine for apps with websockets or crawlers: json-paste logs hundreds of H15 a month. */
@@ -42,12 +44,15 @@ object Classifier:
   /** The app's own line from a dyno (`web.1`), kept to put next to a timeout or 5xx (#24). */
   def appLine(m: LogMessage, at: Instant): Option[AppLine] =
     Option.when(m.source == "app" && isDyno(m.proc)):
-      AppLine(at, m.proc, AppRequestId.findFirstMatchIn(m.text).map(_.group(1)), appSample(m.text), level(m.text))
+      AppLine(at, m.proc, requestId(m.text), appSample(m.text), level(m.text))
 
-  /** A JSON line by its own `level`, a text line by the most severe level word in it. */
+  private def requestId(text: String): Option[String] = AppRequestId.findFirstMatchIn(text).map(_.group(1)).filter(RequestRef.validId)
+
+  /** A JSON line by its own `level`, a text line by the most severe level word in it; a Blood crash line is FATAL. */
   private def level(text: String): Option[Level] = JsonLevel.findFirstMatchIn(text) match
-    case Some(m) => Level.parse(m.group(1))
-    case None    => TextLevel.findAllMatchIn(text).flatMap(m => Level.parse(m.group(1))).maxByOption(_.ordinal)
+    case Some(m)                                        => Level.parse(m.group(1))
+    case None if BloodCrash.findFirstIn(text).isDefined => Some(Level.Fatal)
+    case None                                           => TextLevel.findAllMatchIn(text).flatMap(m => Level.parse(m.group(1))).maxByOption(_.ordinal)
 
   def classify(m: LogMessage): List[Event] =
     if m.source == "heroku" && m.proc == "router" then router(m.text)
@@ -69,12 +74,13 @@ object Classifier:
     val seen = Option.when(f.contains("method"))(Event.Request).toList
     val client = f.get("fwd").flatMap(_.split(',').headOption).map(_.trim).filter(_.nonEmpty).map(c => Event.From(MurmurHash3.stringHash(c)))
     val answered503 = status.contains(503) && f.get("at").contains("info")
-    val unavailable = Option.when(answered503)(Event.Unavailable)
+    val id = f.get("request_id").filter(RequestRef.validId)
+    val unavailable = Option.when(answered503)(Event.Unavailable(id))
     val fast = Option.when(answered503 && f.get("service").exists:
       case Millis(ms) => ms.toIntOption.exists(_ <= FastMillis)
       case _          => false
     )(Event.FastUnavailable)
-    val request = RequestRef(f.get("dyno").filter(isDyno), f.get("request_id").filter(RequestId.matches), f.get("path").map(_.takeWhile(_ != '?')).map(sample))
+    val request = RequestRef(f.get("dyno").filter(isDyno), id, f.get("path").map(_.takeWhile(_ != '?')).map(sample))
     seen ++ client ++ unavailable ++ fast ++ failure.orElse(serverError).map: sig =>
       Event.Observed(sig, sample(text), Option.when(sig == Signal.Timeout || sig == Signal.ServerError)(request))
     .toList
@@ -104,10 +110,18 @@ object Classifier:
   /** A structured (JSON) line is an error by its own `level` only: a WARN whose cause quotes Postgres' `FATAL: …` isn't one. Plain text lines
     * have no level field, so for them the words ERROR or FATAL count. A JSON line at `FATAL` is its own signal: the app says that
     * something is broken for everyone until a person fixes it (a key that's refused, a service it can't reach), which a quiet app may log
-    * only once or twice in five minutes. A text line's FATAL stays an error: Postgres' own `FATAL: …` is quoted in text lines too. */
+    * only once or twice in five minutes. A text line's FATAL stays an error: Postgres' own `FATAL: …` is quoted in text lines too. A
+    * Blood crash line ([[BloodCrash]]) is FATAL too: it has neither word, and it is the one line that says why the dyno crashed.
+    *
+    * With the line's `request_id`: an ERROR line's, so `apperror` counts a request once (a failed request often logs its cause and then
+    * its request line), and a WARN-or-worse line's, so a 503 of the same request isn't taken for "unavailable, retry". */
   private def app(text: String): List[Event] =
     val signal = JsonLevel.findFirstMatchIn(text) match
       case Some(m) if m.group(1).equalsIgnoreCase("FATAL") => Some(Signal.AppFatal)
       case Some(m)                                          => Option.when(m.group(1).equalsIgnoreCase("ERROR"))(Signal.AppError)
+      case None if BloodCrash.findFirstIn(text).isDefined   => Some(Signal.AppFatal)
       case None                                             => Option.when(TextError.findFirstIn(text).isDefined)(Signal.AppError)
-    signal.map(s => Event.Observed(s, appSample(text))).toList
+    val id = requestId(text)
+    signal.map(s => Event.Observed(s, appSample(text))).toList ++
+      id.filter(_ => signal.contains(Signal.AppError)).map(Event.ErrorRequest(_)) ++
+      id.filter(_ => level(text).exists(_.atLeast(Level.Warn))).map(Event.WarnedRequest(_))

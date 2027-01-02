@@ -83,14 +83,14 @@ object TriageSpec extends ZIOSpecDefault:
       def batch(s: OpsState, at: Instant, msgs: LogMessage*) =
         s.record(app, msgs.toList.flatMap(Classifier.classify), at).logged(app, msgs.toList.flatMap(Classifier.appLine(_, at)), at)
       def line(dyno: String, text: String) = LogMessage("app", dyno, text)
-      val h12 = LogMessage("heroku", "router", """at=error code=H12 desc="Request timeout" method=GET path="/a.jar?x=1" host=h request_id=rid-1 fwd="1.2.3.4" dyno=web.1 connect=0ms service=30000ms status=503""")
+      val h12 = LogMessage("heroku", "router", """at=error code=H12 desc="Request timeout" method=GET path="/a.jar?x=1" host=h request_id=rid-1-5d46498b-801f-4501 fwd="1.2.3.4" dyno=web.1 connect=0ms service=30000ms status=503""")
       val s = Seq(
         t0.minusSeconds(40) -> line("web.1", "too early"),
-        t0 -> line("web.1", """{"level":"INFO","message":"Downloading jar","request_id":"rid-1"}"""),
+        t0 -> line("web.1", """{"level":"INFO","message":"Downloading jar","request_id":"rid-1-5d46498b-801f-4501"}"""),
         t0.plusSeconds(10) -> line("web.1", "other request on web.1"),
         t0.plusSeconds(10) -> line("web.2", "another dyno"),
         t0.plusSeconds(30) -> h12,
-        t0.plusSeconds(35) -> line("web.1", """{"level":"INFO","message":"Downloaded jar","durationMs":41000,"request_id":"rid-1"}"""),
+        t0.plusSeconds(35) -> line("web.1", """{"level":"INFO","message":"Downloaded jar","durationMs":41000,"request_id":"rid-1-5d46498b-801f-4501"}"""),
         t0.plusSeconds(70) -> line("web.1", "too late"),
       ).foldLeft(base)((st, e) => batch(st, e._1, e._2))
       val timeout = Triage.events(s, w, Some("timeout"), 10, appLines = true).events
@@ -115,8 +115,8 @@ object TriageSpec extends ZIOSpecDefault:
       val s = (noise ++ Seq(
         t0.plusSeconds(1) -> line("""{"level":"WARN","message":"Sources parse slow"}"""),
         t0.plusSeconds(2) -> line("""{"level":"INFO","message":"Http request served","path":"/llms/g/a/1.0"}"""),
-        t0.plusSeconds(20) -> router("/llms/g/a/1.0", "rid-1"),
-        t0.plusSeconds(21) -> router("/llms/g/a/2.0", "rid-2"),
+        t0.plusSeconds(20) -> router("/llms/g/a/1.0", "rid-1-5d46498b-801f-4501"),
+        t0.plusSeconds(21) -> router("/llms/g/a/2.0", "rid-2-5d46498b-801f-4501"),
         t0.plusSeconds(25) -> line("after"),
       )).sortBy(_._1).foldLeft(base)((st, e) => batch(st, e._1, e._2))
       val events = Triage.events(s, w, Some("servererror"), 10, appLines = true)

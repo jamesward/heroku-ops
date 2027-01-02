@@ -28,10 +28,12 @@ Tuned on real traffic (2026-11-03): `heroku logs -n 1500` dumps of webjars, webj
 | H12 request timeout | 5 |
 | Router faults H11, H13, H14, H17, H19-H23, H99 | 5 |
 | 5xx from the app | 5 and at least 1% of requests |
-| The same, when 90% of them are 503s answered by the app (the router's `at=info`, any service time; not H-code errors such as H12 or H18): its own "unavailable, retry" answer (#28, projects#86) | only once 5xx are in all 5 minutes of the window |
-| App `ERROR` log lines, and `FATAL` in a text line (a JSON line by its `level` field only) | 10 |
-| A JSON app line at `FATAL` (`appfatal`): the app says something is broken for everyone until a person fixes it, such as a key its service refuses. A quiet app may log that once or twice in 5 minutes, below the 10 of `apperror` (partykidsonly's helper, 2027-01-02: every turn failed on a refused Bedrock key, 2 lines a turn) | 1 |
+| The same, when 90% of them are 503s answered by the app (the router's `at=info`, any service time; not H-code errors such as H12 or H18): its own "unavailable, retry" answer (#28, projects#86). Not when the app logged a line at WARN or worse with the same `request_id` for at least half of those 503s: those requests failed (rpms answers 503 and logs `Request failed` when its database is down), and a quiet app might never fill the window | only once 5xx are in all 5 minutes of the window |
+| App `ERROR` log lines, and `FATAL` in a text line (a JSON line by its `level` field only). Lines with the same `request_id` count once (a failed request logs its cause and then its request line); lines without one count one each | 10 |
+| A JSON app line at `FATAL` (`appfatal`): the app says something is broken for everyone until a person fixes it, such as a key its service refuses. A quiet app may log that once or twice in 5 minutes, below the 10 of `apperror` (partykidsonly's helper, 2027-01-02: every turn failed on a refused Bedrock key, 2 lines a turn). Also a text line that starts with `blood trap:`, `blood failure:` or `blood crash:`: a Blood binary's dying words on stderr (a trap, an uncaught failure of `main`, a signal), which have neither ERROR nor FATAL in them. It is the incident's first sample; the crash lines of the same death join the same alert or, a moment later, its incident. Blood has no panic | 1 |
 | Probe: 3 failures in a row (1 per minute) | down until 2 successes |
+
+A `request_id` is Heroku's form only: 20 to 200 ASCII letters, digits or `+/=-` with at least one letter or digit (the router's is a UUID), so a placeholder such as `-` joins no lines (`RequestRef.validId`). A JSON line's sample shows an id of up to 64 characters in full and the first 40 of a longer one.
 
 A condition alerts when it starts. It alerts again only when it starts after 30 minutes without it (not found, not even held), or 24 hours after its last alert if it never stops (`AppState.lastSeen`). A condition that flaps, dipping under its threshold for a minute or two, so alerts once: before, one that came back 33 minutes after its alert fired a second routine run although it had never stopped (projects#86).
 

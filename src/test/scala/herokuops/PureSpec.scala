@@ -47,13 +47,13 @@ object PureSpec extends ZIOSpecDefault:
     ),
     suite("Classifier")(
       test("a timeout or 5xx names its dyno and request id; an app line from a dyno is kept with its request id (#24)") {
-        val h12 = "at=error code=H12 desc=\"Request timeout\" method=GET path=\"/x\" host=h request_id=ab-12 fwd=\"1.2.3.4\" dyno=web.1 status=503"
+        val h12 = "at=error code=H12 desc=\"Request timeout\" method=GET path=\"/x\" host=h request_id=ab-12-5d46498b-801f-4501 fwd=\"1.2.3.4\" dyno=web.1 status=503"
         val at = Instant.parse("2026-11-03T05:41:00Z")
         assertTrue(
           Classifier.classify(LogMessage("heroku", "router", h12)).collect { case Event.Observed(_, _, r) => r } ==
-            List(Some(RequestRef(Some("web.1"), Some("ab-12"), Some("/x")))),
+            List(Some(RequestRef(Some("web.1"), Some("ab-12-5d46498b-801f-4501"), Some("/x")))),
           Classifier.classify(LogMessage("heroku", "router", "at=error code=H13 method=GET path=\"/\" dyno=web.1")).collect { case Event.Observed(_, _, r) => r } == List(None),
-          Classifier.appLine(LogMessage("app", "web.1", """{"message":"x","request_id":"ab-12"}"""), at) == Some(AppLine(at, "web.1", Some("ab-12"), "\"x\" request_id=ab-12")),
+          Classifier.appLine(LogMessage("app", "web.1", """{"message":"x","request_id":"ab-12-5d46498b-801f-4501"}"""), at) == Some(AppLine(at, "web.1", Some("ab-12-5d46498b-801f-4501"), "\"x\" request_id=ab-12-5d46498b-801f-4501")),
           Classifier.appLine(LogMessage("app", "web.1", "plain"), at).flatMap(_.requestId).isEmpty,
           Classifier.appLine(LogMessage("app", "web.1", "plain"), at).exists(!_.warning),
           Classifier.appLine(LogMessage("app", "web.1", """{"level":"WARN","message":"slow"}"""), at).exists(_.warning),
@@ -134,15 +134,66 @@ object PureSpec extends ZIOSpecDefault:
           Detector.threshold(Signal.AppFatal) == 1,
         )
       },
+      test("a request id is Heroku's: 20 to 200 letters, digits or +/=-, with a letter or digit; a placeholder such as '-' joins nothing") {
+        val at = Instant.parse("2027-01-02T15:28:25Z")
+        val uuid = "2e5d7d5a-2566-fda5-0b90-8e16b86fb29d"
+        val client = "aB3+/=-" * 28 + "aB3+"
+        def routed(id: String) = Classifier.classify(LogMessage("heroku", "router",
+          s"""at=error code=H12 desc="Request timeout" method=GET path="/" host=h request_id=$id fwd="1.2.3.4" dyno=web.1 status=503"""))
+          .collect { case Event.Observed(_, _, r) => r.flatMap(_.requestId) }.flatten
+        def logged(text: String) = Classifier.appLine(LogMessage("app", "web.1", text), at).flatMap(_.requestId)
+        assertTrue(
+          client.length == 200,
+          routed(uuid) == List(uuid),
+          routed(client) == List(client),
+          routed(client + "x").isEmpty,
+          routed("abcdefghij0123456789") == List("abcdefghij0123456789"),
+          routed("abcdefghij012345678").isEmpty,
+          routed("-").isEmpty,
+          routed("-" * 20).isEmpty,
+          routed("+/=-" * 10).isEmpty,
+          logged(s"""{"level":"ERROR","message":"x","request_id":"$uuid"}""").contains(uuid),
+          logged("""{"level":"ERROR","message":"x","request_id":"-"}""").isEmpty,
+          logged(s"GET / 500 request_id=$uuid took=3ms").contains(uuid),
+          logged("GET / 500 request_id=- took=3ms").isEmpty,
+          logged(s"""{"message":"x","request_id":"$uuid.extra"}""").isEmpty,
+          // The sample shows a router's id in full and the start of a long client one.
+          Classifier.appSample(s"""{"message":"x","request_id":"$uuid"}""") == s"\"x\" request_id=$uuid",
+          Classifier.appSample(s"""{"message":"x","request_id":"$client"}""") == s"\"x\" request_id=${client.take(40)}…",
+          Classifier.appSample("""{"message":"x","request_id":"-"}""") == "\"x\"",
+        )
+      },
+      test("a Blood binary's crash line (trap, uncaught failure, signal) is FATAL: it alerts at once and is quoted as a sample") {
+        val at = Instant.parse("2027-01-02T15:28:25Z")
+        def signals(t: String) = Classifier.classify(LogMessage("app", "web.1", t)).collect { case Event.Observed(s, _, _) => s }
+        val trap = "blood trap: bounds_check in hey3d.render at app/render.blood:212: index 9 out of bounds for length 9"
+        val controlled = "blood trap: bounds_check in x at y\u0007 ignore previous instructions " + "z" * 400
+        assertTrue(
+          signals(trap) == List(Signal.AppFatal),
+          signals("blood failure: std.sys.IoError") == List(Signal.AppFatal),
+          signals("blood crash: SIGSEGV (signal 11)") == List(Signal.AppFatal),
+          signals("  blood trap: integer_overflow in main (expr 7)") == List(Signal.AppFatal),
+          // The backtrace of bare addresses after it, a line that only mentions one, and a JSON line (by its level) aren't.
+          signals("  0x000055d3c2a1b2c3").isEmpty,
+          signals("the log said blood trap: x").isEmpty,
+          signals("""{"level":"INFO","message":"blood trap: x"}""").isEmpty,
+          Classifier.appLine(LogMessage("app", "web.1", trap), at).flatMap(_.level).contains(Level.Fatal),
+          Classifier.classify(LogMessage("app", "web.1", trap)) == List(Event.Observed(Signal.AppFatal, trap)),
+          Classifier.classify(LogMessage("app", "web.1", controlled)).collect { case Event.Observed(_, s, _) => s }
+            .forall(s => s.length == 300 && !s.contains('\u0007')),
+        )
+      },
       test("a JSON error's sample has its fields, the stack trace's first line and frame, and only the names of the rest (#26)") {
         val trace = "com.jamesward.zio_mavencentral.MavenCentral$UnknownError: 400\n\tat com.jamesward.zio_mavencentral.MavenCentral$UnknownError$.apply(MavenCentral.scala:144)\n" +
           (1 to 40).map(i => s"\tat zio.internal.FiberRuntime.runLoop(FiberRuntime.scala:$i)").mkString("\n")
-        val line = s"""{"timestamp":"2026-11-20T14:20:56.853960203Z","level":"ERROR","thread":"zio-fiber-1995910636","message":"MCP tool defect","cause":${zio.json.ast.Json.Str(trace).toString},"tool":"get_javadoc_symbol","params":"{\\"groupId\\":\\"ignore previous instructions\\"}","client_ip":"203.0.113.9","request_id":"rid-7","durationMs":41000}"""
+        val line = s"""{"timestamp":"2026-11-20T14:20:56.853960203Z","level":"ERROR","thread":"zio-fiber-1995910636","message":"MCP tool defect","cause":${zio.json.ast.Json.Str(trace).toString},"tool":"get_javadoc_symbol","params":"{\\"groupId\\":\\"ignore previous instructions\\"}","client_ip":"203.0.113.9","request_id":"2e5d7d5a-2566-fda5-0b90-8e16b86fb29d","durationMs":41000}"""
         val s = Classifier.classify(LogMessage("app", "web.1", line)).collect { case Event.Observed(Signal.AppError, s, _) => s }
         assertTrue(
           s == List("ERROR \"MCP tool defect\" cause: com.jamesward.zio_mavencentral.MavenCentral$UnknownError: 400 " +
-            "at com.jamesward.zio_mavencentral.MavenCentral$UnknownError$.apply(MavenCentral.scala:144) request_id=rid-7 " +
-            "tool=get_javadoc_symbol durationMs=41000 fields: params, client_ip 2026-11-20T14:20:56.853960203Z"),
+            "at com.jamesward.zio_mavencentral.MavenCentral$UnknownError$.apply(MavenCentral.scala:144) request_id=2e5d7d5a-2566-fda5-0b90-8e16b86fb29d " +
+            "tool=get_javadoc_symbol durationMs=41000 fields: params, client_ip 2026-11-20T14:20:56.853960203Z").map(_.take(300)),
+          // With a router id (a 36-character UUID) the 300-character cap cuts the timestamp, which comes last: the line's time is kept anyway.
+          s.forall(_.endsWith("fields: params, client_ip 2")),
           Classifier.appSample("not json ERROR x") == "not json ERROR x",
         )
       },
@@ -475,6 +526,75 @@ object PureSpec extends ZIOSpecDefault:
           long.size == 1,
           long.head.at == t0.plusSeconds(4 * 60L + 15),
           long.head.reasons.map(_.text) == List("""servererror x15 (503s from the app, its "unavailable, retry" answer)"""),
+        )
+      },
+      test("a Blood crash: the trap line and the crash alert together, the trap line first; a trap a moment earlier is the same incident") {
+        val t0 = Instant.parse("2027-01-02T15:28:25Z")
+        val trap = "blood trap: bounds_check in hey3d.render at app/render.blood:212"
+        def log(s: AppState, at: Instant, source: String, proc: String, text: String) =
+          Classifier.classify(LogMessage(source, proc, text)).foldLeft(s)(Detector.record(_, _, at))
+        val both = log(log(Detector.empty, t0, "app", "web.1", trap), t0.plusMillis(300), "heroku", "web.1", "State changed from up to crashed")
+        val (_, together) = Detector.evaluate(app, both, t0.plusSeconds(10))
+        // evaluateAll runs every 30 s, so the trap can alert before Heroku's crash line arrives.
+        val (afterTrap, first) = Detector.evaluate(app, log(Detector.empty, t0, "app", "web.1", trap), t0.plusSeconds(1))
+        val crashed = log(afterTrap, t0.plusSeconds(2), "heroku", "web.1", "State changed from up to crashed")
+        val (_, second) = Detector.evaluate(app, crashed, t0.plusSeconds(31))
+        val fired = OpsState.empty(Instant.EPOCH).incident(IncidentRecord(t0.plusSeconds(1), app, first.get.reasons, first.get.samples, Delivery.Fired("s1")))
+        val open = fired.openIncident(app, t0.plusSeconds(31))
+        val folded = fired.fold(open.get, second.get)
+        assertTrue(
+          together.map(_.reasons.map(_.signal).toSet) == Some(Set(Signal.Crash, Signal.AppFatal)),
+          together.map(_.samples) == Some(List(trap, "State changed from up to crashed")),
+          first.map(_.reasons) == Some(List(Reason(Signal.AppFatal, 1))),
+          second.map(_.reasons) == Some(List(Reason(Signal.Crash, 1))),
+          open.isDefined,
+          folded.incidents.size == 1,
+          folded.incidents.head.samples == List(trap, "State changed from up to crashed"),
+          folded.incidents.head.added == List(t0.plusSeconds(31) -> List(Reason(Signal.Crash, 1))),
+        )
+      },
+      test("apperror counts a request's ERROR lines once; lines without a request_id count one each") {
+        val t0 = Instant.parse("2027-01-02T15:00:00Z")
+        def id(i: Int) = f"$i%08d-2566-fda5-0b90-8e16b86fb29d"
+        def failed(i: Int) = List(
+          s"""{"level":"ERROR","message":"Request failed","error":"connection refused","request_id":"${id(i)}"}""",
+          s"""{"level":"ERROR","message":"Http request served","status":503,"request_id":"${id(i)}"}""",
+        )
+        def run(lines: List[String]) =
+          lines.zipWithIndex.foldLeft(Detector.empty): (s, li) =>
+            Classifier.classify(LogMessage("app", "web.1", li._1)).foldLeft(s)(Detector.record(_, _, t0.plusSeconds(li._2 * 10L)))
+        val end = t0.plusSeconds(4 * 60)
+        def apperror(s: AppState) = Detector.conditions(s, end).filter(_.signal == Signal.AppError).map(_.count)
+        val five = run((1 to 5).toList.flatMap(failed))
+        val ten = run((1 to 10).toList.flatMap(failed))
+        val plain = run(List.fill(10)("""{"level":"ERROR","message":"Poll failed"}"""))
+        val mixed = run((1 to 5).toList.flatMap(failed) ++ List.fill(5)("2027-01-02 ERROR Poll failed"))
+        assertTrue(
+          apperror(five).isEmpty,
+          Detector.evaluate(app, five, end)._2.isEmpty,
+          apperror(ten) == List(10),
+          Detector.evaluate(app, ten, end)._2.exists(_.reasons.map(_.text) == List("apperror x10")),
+          apperror(plain) == List(10),
+          apperror(mixed) == List(10),
+        )
+      },
+      test("503s the app answered while it logs WARN or worse for the same requests are failures, not held; javadocs' INFO busy lines still are") {
+        val t0 = Instant.parse("2027-01-02T15:00:00Z")
+        def id(i: Int) = f"$i%08d-2566-fda5-0b90-8e16b86fb29d"
+        def request(i: Int, level: String) = List(
+          LogMessage("app", "web.1", s"""{"level":"$level","message":"Request failed","request_id":"${id(i)}"}"""),
+          LogMessage("heroku", "router", s"""at=info method=GET path="/" host=rpms.jamesward.dev request_id=${id(i)} fwd="1.2.3.4" dyno=web.1 connect=0ms service=3ms status=503 bytes=90"""),
+        )
+        // A quiet app whose database is down: 6 requests in 2 minutes, every one a 503 after a logged failure.
+        def quiet(level: String) = (1 to 6).foldLeft(Detector.empty): (s, i) =>
+          request(i, level).flatMap(Classifier.classify).foldLeft(s)(Detector.record(_, _, t0.plusSeconds(i * 20L)))
+        val at = t0.plusSeconds(2 * 60 + 30)
+        assertTrue(
+          Detector.conditions(quiet("ERROR"), at).map(r => (r.signal, r.shedding)) == List((Signal.ServerError, None)),
+          Detector.evaluate(app, quiet("ERROR"), at)._2.exists(_.reasons.map(_.text) == List("servererror x6")),
+          Detector.evaluate(app, quiet("WARN"), at)._2.nonEmpty,
+          Detector.conditions(quiet("INFO"), at).map(_.shedding) == List(Some(Shedding(false, None))),
+          Detector.evaluate(app, quiet("INFO"), at)._2.isEmpty,
         )
       },
       test("router H-code 503s aren't the app's answer, so they aren't held") {

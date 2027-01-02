@@ -14,6 +14,13 @@ final case class Bucket(
     unavailable: Int = 0,
     /** Requests per client hash, at most [[Detector.MaxClients]] clients. */
     clients: Map[Int, Int] = Map.empty,
+    /** The `request_id`s of the app's ERROR lines (at most [[Detector.MaxIds]]), and how many of the minute's ERROR lines they cover: `apperror`
+      * counts each request once. */
+    errorRequests: Set[String] = Set.empty,
+    errorLinesWithId: Int = 0,
+    /** The `request_id`s of the app's lines at WARN or worse, and of the 503s it answered (each at most [[Detector.MaxIds]]). */
+    warnedRequests: Set[String] = Set.empty,
+    unavailableRequests: Set[String] = Set.empty,
 )
 
 final case class AppState(
@@ -88,6 +95,12 @@ object Detector:
   val BaselineMinutes = 10
   /** Distinct clients counted per minute; beyond it a minute's count reads as "at least". */
   val MaxClients = 500
+  /** Distinct request ids kept per minute, of each kind; an ERROR line past it counts as a line of its own. */
+  val MaxIds = 500
+  /** Not held: at least this share of the window's app-answered 503s (those with a `request_id`) have an app line at WARN or worse of the
+    * same request. The app says those requests failed (a database that is down: rpms logs `Request failed` and answers 503), while javadocs'
+    * busy answers log at INFO. */
+  val FailingShare = 0.5
 
   def threshold(signal: Signal): Int = Thresholds(signal)
 
@@ -103,7 +116,12 @@ object Detector:
     val updated = event match
       case Event.Request => b.copy(requests = b.requests + 1)
       case Event.FastUnavailable => b.copy(fastUnavailable = b.fastUnavailable + 1)
-      case Event.Unavailable => b.copy(unavailable = b.unavailable + 1)
+      case Event.Unavailable(id) => b.copy(unavailable = b.unavailable + 1, unavailableRequests = add(b.unavailableRequests, id))
+      case Event.ErrorRequest(id) =>
+        if b.errorRequests.contains(id) || b.errorRequests.size < MaxIds then
+          b.copy(errorRequests = b.errorRequests + id, errorLinesWithId = b.errorLinesWithId + 1)
+        else b
+      case Event.WarnedRequest(id) => b.copy(warnedRequests = add(b.warnedRequests, Some(id)))
       case Event.From(c) =>
         if b.clients.contains(c) || b.clients.size < MaxClients then b.copy(clients = b.clients.updated(c, b.clients.getOrElse(c, 0) + 1)) else b
       case Event.Measured(_, memory) => b.copy(memory = Some(b.memory.fold(MemoryPeak.of(memory))(_.max(memory))))
@@ -120,6 +138,8 @@ object Detector:
       case Event.Measured(dyno, memory) if s.lastMemory.forall(!_.at.isAfter(at)) => Some(MemoryReading(at, dyno, memory))
       case _                                                                       => s.lastMemory
     s.copy(buckets = (s.buckets.updated(m, updated)).filter((k, _) => k > m - KeepMinutes), lastCrash = crashed, lastMemory = measured)
+
+  private def add(ids: Set[String], id: Option[String]): Set[String] = id.filter(_ => ids.size < MaxIds).fold(ids)(ids + _)
 
   private def near(a: Instant, b: Instant, within: Duration): Boolean =
     !a.isBefore(b.minus(within)) && !a.isAfter(b.plus(within))
@@ -150,9 +170,10 @@ object Detector:
       val failures = s.probeFailures + 1
       s.copy(probeFailures = failures, probeSuccesses = 0, down = s.down || failures >= DownAfterFailures)
 
+  /** The window's buckets, newest first. */
   private def window(s: AppState, at: Instant): List[Bucket] =
     val m = minute(at)
-    s.buckets.collect { case (k, b) if k > m - WindowMinutes && k <= m => b }.toList
+    s.buckets.toList.collect { case (k, b) if k > m - WindowMinutes && k <= m => k -> b }.sortBy(-_._1).map(_._2)
 
   /** What is wrong right now, whether or not it has alerted. */
   def conditions(s: AppState, at: Instant): List[Reason] = reasons(s, at)
@@ -161,7 +182,11 @@ object Detector:
 
   private def reasons(s: AppState, at: Instant): List[Reason] =
     val w = window(s, at)
-    def total(sig: Signal) = w.map(_.counts.getOrElse(sig, 0)).sum
+    def lines(sig: Signal) = w.map(_.counts.getOrElse(sig, 0)).sum
+    // An ERROR line with a request_id counts once per request in the window: a failed request often logs its cause, then its request line.
+    def total(sig: Signal) =
+      if sig == Signal.AppError then lines(sig) - w.map(_.errorLinesWithId).sum + w.flatMap(_.errorRequests).toSet.size
+      else lines(sig)
     val counted = Thresholds.toList.collect { case (sig, min) if total(sig) >= min => Reason(sig, total(sig)) }
     val requests = w.map(_.requests).sum
     val errors = total(Signal.ServerError)
@@ -173,7 +198,10 @@ object Detector:
   private def shedding(s: AppState, at: Instant, errors: Int): Option[Shedding] =
     val m = minute(at)
     val w = (m - WindowMinutes + 1 to m).map(k => s.buckets.getOrElse(k, noBucket))
-    Option.when(w.map(_.unavailable).sum >= errors * SheddingShare):
+    val answered = w.flatMap(_.unavailableRequests).toSet
+    val warned = w.flatMap(_.warnedRequests).toSet
+    val failing = answered.nonEmpty && answered.count(warned) >= answered.size * FailingShare
+    Option.when(!failing && w.map(_.unavailable).sum >= errors * SheddingShare):
       Shedding(w.forall(_.counts.getOrElse(Signal.ServerError, 0) > 0), burst(s, m, w, errors))
 
   private def burst(s: AppState, m: Long, w: Seq[Bucket], errors: Int): Option[Burst] =
@@ -204,5 +232,8 @@ object Detector:
     )
     if due.isEmpty then (next, None)
     else
-      val samples = window(s, at).flatMap(_.samples.values.flatten).distinct.take(5)
+      // The alerted conditions' samples first, an app's FATAL line (a Blood crash's trap) before all: it says why.
+      val first = due.map(_.signal).sortBy(sig => if sig == Signal.AppFatal then -1 else sig.ordinal)
+      val w = window(s, at)
+      val samples = (first ++ Signal.values.filterNot(first.contains)).flatMap(sig => w.flatMap(_.samples.getOrElse(sig, Nil))).distinct.take(5)
       (next, Some(Alert(app, at, due, samples)))
